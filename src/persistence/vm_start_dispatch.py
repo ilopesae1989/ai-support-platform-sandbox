@@ -67,3 +67,40 @@ def vm_start_dispatch(reader, execution, row, lookup, binding):
     return {"status": "dispatch_attributed_effect_unconfirmed", "operation_id": snapshot.operation_id,
             "approval_sha256": hashlib.sha256(approval.encode("utf-8")).hexdigest(),
             "procedure_id": procedure, "step_id": step}
+
+
+def write_pause_observations(reader, execution, binding):
+    """Private, scoped inventory diagnostics. Observations cannot advance a workflow."""
+    from src.runtime.write_pause import WritePause
+
+    exists = ("SELECT OBJECT_ID(N'dbo.incident_write_pauses', N'U')" if reader.sql_server else
+              "SELECT name FROM sqlite_master WHERE type='table' AND name='incident_write_pauses'")
+    if not any(entry[0] for entry in reader.rows(exists)):
+        return None  # historical schema, or metadata unavailable
+    prefix = "TOP (17) " if reader.sql_server else ""
+    limit = "" if reader.sql_server else " LIMIT 17"
+    records = list(reader.rows(
+        f"SELECT {prefix}operation_id, execution_id, record_json, record_sha256 "
+        f"FROM {reader.prefix}incident_write_pauses WHERE execution_id = {reader.bind('execution')} "
+        f"ORDER BY operation_id{limit}", {"execution": execution.execution_id}))
+    if not records:
+        return None
+    observations = []
+    for operation, owner, raw, digest in records[:16]:
+        try:
+            pause = WritePause.decode(raw, digest)
+        except (TypeError, ValueError, RecursionError):
+            return {"status": "review_required"}
+        if ((owner, pause.execution_id, pause.operation_id, pause.affinity_sha256,
+             pause.installation_id, pause.release_id, pause.binding_sha256) != (
+                execution.execution_id, execution.execution_id, operation, execution.affinity.fingerprint,
+                execution.affinity.installation_id, execution.affinity.release.release_id, binding)):
+            return {"status": "review_required"}
+        observations.append({
+            "operation_id": operation, "procedure_id": pause.procedure_id, "step_id": pause.step_id,
+            "approval_sha256": hashlib.sha256(pause.approval_id.encode()).hexdigest(),
+            "pause_response_id": pause.pause_response_id, "mcp_request_id": pause.mcp_request_id,
+            "arguments_hmac": pause.arguments_hmac, "fingerprint_key_ref": pause.fingerprint_key_ref,
+        })
+    return {"status": "recorded",
+            "observations": observations, "truncated": len(records) > 16}

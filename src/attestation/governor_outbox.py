@@ -129,13 +129,50 @@ def native_response_id(response):
 class GovernorAttestationPublisher:
     """Called by AzureOperationsExecutor after its verified approval continuation."""
     def __init__(self, *, outbox, project_endpoint, backend_pins, attestor_pin,
-                 deployment_pins, fingerprint_key, clock=None):
+                 deployment_pins, fingerprint_key, clock=None, installation_id=None):
         self.outbox, self.project = outbox, project_endpoint
         self.backends, self.attestor, self.deployments = dict(backend_pins), attestor_pin, dict(deployment_pins)
         self.key = bytes(fingerprint_key)
         if len(self.key) != 32 or set(self.backends) != {"group_list", "compute_vm_power-state"} or set(self.deployments) != set(self.backends):
             raise ValueError("Exact READ/WRITE producer registry required")
+        self.installation_id = installation_id
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+
+    def check_write_destination(self, *, installation_id, binding):
+        if self.installation_id != installation_id or self.project != binding.project_endpoint:
+            raise ValueError("Governor configuration belongs to a different installation or project.")
+        tool = "compute_vm_power-state"
+        deployment = self.deployments[tool]
+        if ((binding.agent_definition.name, binding.agent_definition.version, binding.server_label)
+                != (deployment["agent_name"], deployment["agent_version"], deployment["server_label"])
+                or self.backends[tool].scope != self.attestor.scope):
+            raise ValueError("Governor WRITE publication or attestation scope differs.")
+
+    def write_pause(self, *, request, approval, binding, affinity):
+        from src.runtime.write_pause import WritePause
+
+        self.check_write_destination(installation_id=affinity.installation_id, binding=binding)
+        tool = approval.tool_name
+        if tool != "compute_vm_power-state" or approval.server_label != binding.server_label:
+            raise ValueError("Unexpected MCP pause for VM Start.")
+        deployment = self.deployments[tool]
+        observed = self.clock()
+        if observed.utcoffset() is None:
+            raise ValueError("Governor observation requires a timezone.")
+        return WritePause(
+            installation_id=affinity.installation_id, release_id=affinity.release.release_id,
+            affinity_sha256=affinity.fingerprint, execution_id=request.workflow_id,
+            operation_id=request.operation_id, approval_id=request.approval_id,
+            procedure_id=request.procedure_id, step_id=request.step_id, binding_sha256=binding.fingerprint,
+            trusted_scope=self.backends[tool].scope, agent_name=binding.agent_definition.name,
+            agent_version=binding.agent_definition.version, server_label=binding.server_label,
+            pause_response_id=approval.response_id, mcp_request_id=approval.approval_request_id,
+            arguments_hmac=fingerprint(self.key, "arguments", canonical_subject_v1(approval.arguments)),
+            fingerprint_key_ref=hmac.digest(self.key, b"AI-SUPPORT-PREWRITE-KEY-ID-V1", "sha256").hex(),
+            revision_hmac=fingerprint(self.key, "revision", deployment["revision"].encode("ascii")),
+            image_hmac=fingerprint(self.key, "image", deployment["image"].encode("ascii")),
+            observed_at=observed.astimezone(timezone.utc).isoformat(timespec="microseconds"),
+        )
 
     def publish(self, *, request, approval, response, agent_definition, dispatch_ledger, started_at):
         from src.workflows.incident_resolution.azure_operations_models import VerifiedAzureOperationRequest

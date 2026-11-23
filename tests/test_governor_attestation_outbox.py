@@ -203,3 +203,17 @@ def test_config_rejects_attestor_reusing_sql_authority(tmp_path, role):
     env["F27_ATTESTATION_CONFIG_SHA256"] = hashlib.sha256(raw).hexdigest()
     with pytest.raises(ValueError, match="Separate core"):
         load_attestation_configuration(env)
+
+
+@pytest.mark.parametrize("installation", ["customer-a", "latest", " customer-a"])
+def test_installation_for_admitted_write_comes_from_the_pinned_config(tmp_path, installation):
+    _, cfg, env = configuration(tmp_path)
+    cfg["installation_id"] = installation
+    raw = json.dumps(cfg).encode()
+    Path(env["F27_ATTESTATION_CONFIG_PATH"]).write_bytes(raw)
+    env["F27_ATTESTATION_CONFIG_SHA256"] = hashlib.sha256(raw).hexdigest()
+    if installation == "customer-a":
+        assert load_attestation_configuration(env)["installation_id"] == installation
+    else:
+        with pytest.raises(ValueError):
+            load_attestation_configuration(env)

@@ -11,6 +11,7 @@ import time
 from typing import Generic
 
 from src.runtime.execution_affinity import ExecutionAffinity, require_digest, require_identifier
+from src.runtime.write_pause import WritePause
 from src.runtime.incident_execution import AdmissionClosedError, IncidentExecution, IncidentExecutionConflictError
 from src.runtime.incident_continuation_codec import ContinuationPayloadCodec, InvocationT
 from src.runtime.incident_continuation_store import (
@@ -43,6 +44,8 @@ class ExecutionContinuationStore:
         self._sql_server = sql_server
         prefix = "dbo." if sql_server else ""
         self._executions = prefix + "incident_executions"
+        self._write_pauses = prefix + "incident_write_pauses"
+        self._dispatch_claims = prefix + "operation_dispatch_claims"
         self._drains = prefix + "incident_admission_drains"
         self._closures = prefix + "incident_rejection_closures"
         self._resolutions = prefix + "incident_resolution_closures"
@@ -110,6 +113,33 @@ FROM {self._executions} {self._lock()} WHERE execution_id = %(execution_id)s
         if row[0] != execution_id:
             raise IncidentExecutionConflictError("Execution identity changed.")
         return IncidentExecution(execution_id=row[0], input_sha256=row[1], affinity=affinity)
+
+    def record_write_pause(self, pause: WritePause) -> None:
+        """A fresh committed insert is required to continue the original call."""
+        if type(pause) is not WritePause:
+            raise TypeError("An explicit VM Start pause is required.")
+        affinity = self.execution_affinity
+        if (pause.installation_id, pause.release_id, pause.affinity_sha256) != (
+                affinity.installation_id, affinity.release.release_id, affinity.fingerprint):
+            raise IncidentExecutionConflictError("WRITE pause belongs to a different release.")
+        raw = pause.encode()
+        params = {"operation": pause.operation_id, "execution": pause.execution_id,
+                  "digest": hashlib.sha256(raw.encode()).hexdigest(), "record": raw}
+        with self._transaction() as cursor:
+            job = self._job(cursor, pause.approval_id)
+            correlation, status, decision = self._approval(cursor, pause.approval_id)
+            if (job.execution_id != pause.execution_id or job.status != IncidentContinuationStatus.CLAIMED
+                    or job.invocation.action.approval_id != pause.approval_id
+                    or job.invocation.action.decision != ApprovalDecision.APPROVE
+                    or correlation.workflow_id != pause.execution_id or status != "claimed" or decision != 1):
+                raise IncidentExecutionConflictError("WRITE pause requires this admitted positive HITL claim.")
+            claim = self._execute(cursor, f"SELECT operation_id FROM {self._dispatch_claims} {self._lock()} "
+                                  "WHERE operation_id = %(operation)s", {"operation": pause.operation_id}).fetchone()
+            if claim is None or claim[0] != pause.operation_id:
+                raise IncidentExecutionConflictError("Exact co-located dispatch claim is required.")
+            self._execute(cursor, f"INSERT INTO {self._write_pauses} "
+                          "(operation_id, execution_id, record_sha256, record_json) "
+                          "VALUES (%(operation)s, %(execution)s, %(digest)s, %(record)s)", params)
 
     def _drain_scope(self):
         affinity = self.execution_affinity

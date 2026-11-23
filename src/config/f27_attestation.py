@@ -34,8 +34,12 @@ def load_attestation_configuration(environment):
             result[key] = value
         return result
     cfg = json.loads(raw, object_pairs_hook=unique)
-    if set(cfg) != {"schema", "scope", "project_endpoint", "keys", "deployments", "sql", "blob"} or cfg["schema"] != "f27-runtime-attestation-v1":
+    fields = {"schema", "scope", "project_endpoint", "keys", "deployments", "sql", "blob"}
+    if set(cfg) not in (fields, fields | {"installation_id"}) or cfg["schema"] != "f27-runtime-attestation-v1":
         raise ValueError("Exact runtime attestation configuration required")
+    if "installation_id" in cfg:
+        from src.runtime.execution_affinity import require_identifier
+        require_identifier(cfg["installation_id"], "attestation installation")
     if set(cfg["keys"]) != {"group_list", "compute_vm_power-state", "attestor"}:
         raise ValueError("Exact three-key registry required")
     pins = {}
@@ -88,4 +92,5 @@ def build_governor_attestation_publisher(environment):
     outbox = AzureSqlGovernorOutbox(read_factory=factory, write_factory=factory)
     return GovernorAttestationPublisher(outbox=outbox, project_endpoint=cfg["project_endpoint"],
         backend_pins={k: cfg["pins"][k] for k in ("group_list", "compute_vm_power-state")}, attestor_pin=cfg["pins"]["attestor"],
-        deployment_pins=cfg["deployments"], fingerprint_key=key)
+        deployment_pins=cfg["deployments"], fingerprint_key=key,
+        installation_id=cfg.get("installation_id"))

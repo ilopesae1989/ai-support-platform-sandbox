@@ -758,6 +758,7 @@ class FoundryAgents:
         message: str,
         *,
         agent_definition: FoundryAgentDefinition | None = None,
+        single_attempt: bool = False,
     ) -> AzureOperationsInvocation:
         """
         Inicia una única ejecución Azure Operations
@@ -799,6 +800,10 @@ class FoundryAgents:
             definition
         )
 
+        if single_attempt:
+            # This begin/continue pair owns its fresh agent and OpenAI client.
+            # Install the policy before Responses resources are used by the SDK.
+            agent.client.client.max_retries = 0
         session = agent.create_session()
 
         if session is None:

@@ -247,3 +247,42 @@ def test_sql_closed_drain_rolls_back_new_admission():
         queue.admit(execution_id="wf-one", input_sha256="f"*64)
     assert all("INSERT INTO" not in statement for statement in sqls(cur))
     assert_closed(conn, cur, committed=0, rolled_back=1)
+
+
+@pytest.mark.parametrize("fault", [None, "foreign_claim", "negative", "wrong_job_decision", "lost_ack"])
+def test_admitted_write_pause_is_one_insert_in_the_claimed_scope(fault, monkeypatch):
+    from src.runtime.write_pause import WritePause
+
+    scope = affinity()
+    pause = WritePause(installation_id=scope.installation_id, release_id=scope.release.release_id,
+        affinity_sha256=scope.fingerprint, execution_id="wf-one", operation_id="op-one",
+        approval_id="apr-one", procedure_id="VM", step_id="1", binding_sha256="a"*64,
+        trusted_scope="installation:a", agent_name="agent-write", agent_version="3", server_label="write",
+        pause_response_id="resp_one", mcp_request_id="req_one", arguments_hmac="hmac:"+"b"*64,
+        fingerprint_key_ref="c"*64, revision_hmac="hmac:"+"d"*64, image_hmac="hmac:"+"e"*64,
+        observed_at="2026-01-01T00:00:00+00:00")
+    action = decision_context(SimpleNamespace(approval_id="apr-one", conversation_id="conversation"),
+                              decision="reject" if fault == "wrong_job_decision" else "approve")
+    job = list(job_row("claimed", 1, "worker"))
+    job[1] = CODEC.encode(action)
+    queue, _, conn, cur = adapters([tuple(job), execution_row(), approval_row("claimed", fault != "negative"),
+                                    ("op-ONE" if fault == "foreign_claim" else "op-one",)])
+    if fault == "lost_ack":
+        def lost_ack():
+            conn.commit_count += 1
+            raise TimeoutError("commit")
+        monkeypatch.setattr(conn, "commit", lost_ack)
+    if fault is None:
+        queue.record_write_pause(pause)
+    else:
+        with pytest.raises((TimeoutError, IncidentExecutionConflictError)):
+            queue.record_write_pause(pause)
+    inserts = [(sql, params) for sql, params in cur.executions if "INSERT INTO" in sql]
+    if fault in (None, "lost_ack"):
+        assert len(inserts) == 1 and "dbo.incident_write_pauses" in inserts[0][0]
+        args = inserts[0][1]
+        assert WritePause.decode(args["record"], args["digest"]) == pause
+        assert any("DBO.OPERATION_DISPATCH_CLAIMS WITH (UPDLOCK, HOLDLOCK)" in sql for sql in sqls(cur))
+        assert conn.commit_count == 1
+    else:
+        assert inserts == [] and conn.commit_count == 0

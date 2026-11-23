@@ -139,6 +139,7 @@ def test_sql_dispatch_uses_one_snapshot_and_exact_ledger_identity(deployment, cl
         ("FROM dbo.incident_affine_continuation_jobs", [("apr-one", "wf-one", "claimed")]),
         ("FROM dbo.incident_continuation_jobs", []), ("JSON_VALUE(payload_json", [("cp-one", json.dumps(cp))]),
         ("checkpoint_id = %(parent)s", [(json.dumps(root),)]),
+        ("OBJECT_ID(N'dbo.incident_write_pauses'", [(None,)]),
         ("JOIN dbo.incident_affine_continuation_jobs", [("wf-one", "wf-one", "apr-one", "apr-one", "req-one", "cp-one", True)]),
         ("checkpoint_id = %(parent)s", [(json.dumps(cp),)]),
         ("OBJECT_ID", [(1,)]), ("FROM dbo.operation_dispatch_claims", values[claim])])

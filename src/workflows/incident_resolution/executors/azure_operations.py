@@ -117,6 +117,7 @@ class AzureOperationsExecutor(Executor):
         ) = None,
         vm_start_route: GovernedVmStartRoute | None = None,
         attestation_publisher=None,
+        execution_store=None,
     ) -> None:
         super().__init__(
             id="azure_operations"
@@ -159,6 +160,7 @@ class AzureOperationsExecutor(Executor):
             )
         if vm_start_route is not None and not isinstance(vm_start_route, GovernedVmStartRoute):
             raise TypeError("vm_start_route must be GovernedVmStartRoute.")
+        self._execution_store = execution_store
         self._vm_start_route = vm_start_route
         if attestation_publisher is not None:
             from src.attestation.governor_outbox import GovernorAttestationPublisher
@@ -1828,6 +1830,17 @@ Restricciones obligatorias:
                 request, project_endpoint=self._agents.project_endpoint
             )
 
+        admitted_write = request.operation_kind == OperationKind.WRITE and self._execution_store is not None
+        if admitted_write:
+            if not callable(getattr(self._execution_store, "record_write_pause", None)):
+                raise TypeError("Admitted WRITE requires a durable pause store.")
+            if governed_write_binding is None or self._attestation_publisher is None:
+                raise ValueError("Admitted WRITE requires its governed binding and attestation publisher.")
+            self._attestation_publisher.check_write_destination(
+                installation_id=self._execution_store.execution_affinity.installation_id,
+                binding=governed_write_binding,
+            )
+
         governed_read_authority = None
 
         if (
@@ -1937,7 +1950,7 @@ Restricciones obligatorias:
                 request.operation_kind
                 == OperationKind.WRITE
             ):
-                write_options = {}
+                write_options = {"single_attempt": True} if admitted_write else {}
                 if governed_write_binding is not None:
                     write_options["agent_definition"] = governed_write_binding.agent_definition
                 invocation = (
@@ -2014,6 +2027,13 @@ Restricciones obligatorias:
                 #
                 # No vuelve a atravesar claim().
                 #
+                if admitted_write:
+                    pause = self._attestation_publisher.write_pause(
+                        request=request, approval=approval, binding=confirmed_binding,
+                        affinity=self._execution_store.execution_affinity,
+                    )
+                    self._execution_store.record_write_pause(pause)
+
                 invocation = (
                     await self._agents
                     .continue_azure_operations(
@@ -2132,6 +2152,9 @@ Restricciones obligatorias:
                     dispatch_ledger=self._operation_dispatch_ledger, started_at=attestation_started_at)
 
         except Exception as exc:
+            if admitted_write:
+                # A failed/ambiguous commit or lost response is not an operation result.
+                raise
             await self._emit_result(
                 ctx,
                 AzureOperationResult(

@@ -64,6 +64,7 @@ def build_azure_domain_composition(
     capability_foundry_agent_binding_registry: CapabilityFoundryAgentBindingRegistry | None = None,
     vm_start_route: GovernedVmStartRoute | None = None,
     attestation_publisher=None,
+    execution_store=None,
     azure_read_tool_authority_registry: AzureReadToolAuthorityRegistry | None = None,
 ) -> AzureDomainComposition:
     """Construye nodos nuevos con dependencias suministradas por el caller.
@@ -97,6 +98,8 @@ def build_azure_domain_composition(
         if not isinstance(azure_read_tool_authority_registry, AzureReadToolAuthorityRegistry):
             raise TypeError("Invalid READ authority registry.")
         selector_options["azure_read_tool_authority_registry"] = azure_read_tool_authority_registry
+    if execution_store is not None:
+        selector_options["execution_store"] = execution_store
     if attestation_publisher is not None:
         from src.attestation.governor_outbox import GovernorAttestationPublisher
         if type(attestation_publisher) is not GovernorAttestationPublisher:

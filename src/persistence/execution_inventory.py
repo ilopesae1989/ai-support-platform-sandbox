@@ -169,9 +169,13 @@ def _dispatch_binding(consumer, deployment):
 def _report(consumer, evidence, following, legacy, *, reader=None, lookup=None, binding=None):
     rows = [item.describe(consumer) for item in evidence.values()]
     if binding is not None:
-        from src.persistence.vm_start_dispatch import vm_start_dispatch
+        from src.persistence.vm_start_dispatch import vm_start_dispatch, write_pause_observations
 
         for row in rows:
+            if row["compatible"]:
+                pauses = write_pause_observations(reader, evidence[row["execution_id"]], binding)
+                if pauses is not None:
+                    row["vm_start_pauses"] = pauses
             row["vm_start_dispatch"] = vm_start_dispatch(
                 reader, evidence[row["execution_id"]], row, lookup, binding)
     blockers = []

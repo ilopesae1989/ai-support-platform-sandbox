@@ -143,3 +143,33 @@ La lectura usa metadatos JSON y consultas SELECT dentro del corte de la
 página. SQLite usa la codificación de los checkpoints indicada para la copia.
 Ante una reserva sin respuesta el operador conserva el incidente abierto.
 Los modos de drenaje y revisión global mantienen su contrato.
+
+### Pausa nativa previa al WRITE admitido
+
+Una instalación candidata inyecta el almacén de admisión en el grafo y vincula
+su identidad mediante `installation_id` en la configuración de atestación con
+huella verificada. El proyecto, la publicación WRITE y el ámbito de las claves
+deben coincidir. El core requiere la migración candidata
+`e3_write_pause_v1.sql` después de las tablas de claims y ejecuciones. El
+operador concede INSERT al escritor y SELECT al lector de diagnóstico según
+las identidades del destino. La activación del host queda sujeta al proceso de
+release existente.
+
+Después de verificar la pausa MCP y antes de continuar, la reserva, la admisión
+y la aprobación positiva reclamada se comprueban en la base del cliente.
+Sólo una inserción nueva con commit confirmado permite seguir al escritor
+original. El cliente SDK del WRITE admitido desactiva reintentos para esa
+sesión. Una respuesta perdida requiere conciliación. La fila permanece
+inmutable por la interfaz del producto y carece de ID final o autoridad de cierre.
+El vínculo con el checkpoint humano se conserva en pending_approvals.
+
+En la vista de despacho del inventario, `vm_start_pauses` presenta la operación,
+los IDs nativos de pausa y petición, la huella de aprobación, la del destino
+aprobado (HMAC de sus argumentos) y la referencia de la clave de huellas.
+La referencia identifica la clave al cotejar versiones conservadas por el
+operador. El campo aparece en ejecuciones compatibles que tienen observaciones
+en una tabla visible. Cada ejecución muestra hasta 16 observaciones y señala las adicionales
+con `truncated`. Una discrepancia de ámbito, binding o integridad requiere
+revisión. La columna JSON privada conserva la evidencia completa. El diagnóstico
+refleja preparación previa al envío. Un efecto en Azure necesita evidencia
+independiente y la poscondición del procedimiento.

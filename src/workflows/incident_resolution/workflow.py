@@ -443,6 +443,8 @@ def build_incident_resolution_workflow(
         selector_options["azure_read_tool_authority_registry"] = read_authorities
         transition_options["azure_read_tool_authority_registry"] = read_authorities
 
+    if execution_store is not None:
+        selector_options["execution_store"] = execution_store
     azure_composition = build_azure_domain_composition(
         agents=foundry_agents,
         operation_dispatch_ledger=dispatch_ledger,
