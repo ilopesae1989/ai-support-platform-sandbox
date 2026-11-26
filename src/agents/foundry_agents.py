@@ -259,7 +259,7 @@ class FoundryAgents:
 
             allow_preview=(
                 False
-                if definition.key == AgentKey.AZURE_OPERATIONS
+                if definition.key in (AgentKey.AZURE_OPERATIONS, AgentKey.REVIEWER)
                 else self._allow_preview
             ),
 
