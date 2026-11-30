@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 
 from azure.ai.projects.aio import AIProjectClient
+from openai import DefaultAsyncHttpxClient
 
 
 @dataclass(frozen=True)
@@ -12,14 +13,19 @@ class ReviewerEndpointRunner:
     agent_version: str
 
     async def run(self, text: str):
-        async with AIProjectClient(endpoint=self.project_endpoint, credential=self.credential) as project:
-            async with project.get_openai_client(agent_name=self.agent_name, max_retries=0) as client:
-                response = await client.responses.create(
-                    input=[{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}],
-                    store=False,
-                    max_output_tokens=3072,
-                    extra_headers={"x-agent-version-override": self.agent_version},
-                )
+        async with (
+            AIProjectClient(endpoint=self.project_endpoint, credential=self.credential) as project,
+            DefaultAsyncHttpxClient(follow_redirects=False) as http_client,
+            project.get_openai_client(
+                agent_name=self.agent_name, http_client=http_client, max_retries=0
+            ) as client,
+        ):
+            response = await client.responses.create(
+                input=[{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}],
+                store=False,
+                max_output_tokens=3072,
+                extra_headers={"x-agent-version-override": self.agent_version},
+            )
 
         reference = (response.model_extra or {}).get("agent_reference")
         if not isinstance(reference, dict) or (

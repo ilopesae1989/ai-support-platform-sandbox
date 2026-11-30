@@ -4,7 +4,6 @@ import time
 
 import httpx
 import pytest
-from azure.ai.projects.aio import AIProjectClient
 from azure.core.credentials import AccessTokenInfo
 from azure.identity import ManagedIdentityCredential
 
@@ -19,7 +18,7 @@ ENDPOINT = "https://reviewer-test.invalid/api/projects/synthetic"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["ok", "older_version", "missing_version", "excess_input", "forbidden", "transient"])
+@pytest.mark.parametrize("scenario", ["ok", "older_version", "missing_version", "excess_input", "forbidden", "transient", "redirect_307", "redirect_308"])
 async def test_review_endpoint(monkeypatch, scenario):
     monkeypatch.setenv("FOUNDRY_AGENT_REVIEWER_VERSION", "4")
     request = build_review_request(
@@ -36,8 +35,12 @@ async def test_review_endpoint(monkeypatch, scenario):
                   {"criterion": criterion, "outcome": "pass", "reason": "Supported by the summary.",
                    "evidence_refs": ["/candidate/summary"]} for criterion in REQUIRED_REVIEW_CRITERIA]}
     sent = []
-    def respond(req):
+    async def respond(transport, req):
         sent.append(req)
+        if scenario in {"redirect_307", "redirect_308"}:
+            assert len(sent) == 1, "Reviewer must contact its endpoint only once"
+            status = 307 if scenario == "redirect_307" else 308
+            return httpx.Response(status, headers={"Location": "./responses"}, content=b"")
         if scenario in {"forbidden", "transient"}:
             return httpx.Response(403 if scenario == "forbidden" else 503, json={"error": {"code": "fixture"}})
         result = {"id":"resp_test", "object":"response", "status":"completed", "created_at":1, "model":"test",
@@ -57,16 +60,15 @@ async def test_review_endpoint(monkeypatch, scenario):
         return AccessTokenInfo("offline", int(time.time()) + 3600)
 
     monkeypatch.setattr(ManagedIdentityCredential, "get_token_info", token)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        monkeypatch.setattr(AIProjectClient, "_get_openai_http_client", lambda self, kwargs: http)
-        run_review = build_foundry_production_review_runner(FoundryProductionSettings(
-            project_endpoint=ENDPOINT, managed_identity_client_id="11111111-1111-4111-8111-111111111111"))
-        if scenario == "ok":
-            result = await run_review(request)
-            assert result.request_sha256 == envelope["request_sha256"] and len(result.findings) == 7
-        else:
-            with pytest.raises(ReviewAgentAdapterError, match="runner_failed"):
-                await run_review(request)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    run_review = build_foundry_production_review_runner(FoundryProductionSettings(
+        project_endpoint=ENDPOINT, managed_identity_client_id="11111111-1111-4111-8111-111111111111"))
+    if scenario == "ok":
+        result = await run_review(request)
+        assert result.request_sha256 == envelope["request_sha256"] and len(result.findings) == 7
+    else:
+        with pytest.raises(ReviewAgentAdapterError, match="runner_failed"):
+            await run_review(request)
 
     call, = sent
     assert call.method == "POST"
