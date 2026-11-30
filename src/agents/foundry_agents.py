@@ -33,6 +33,7 @@ from src.review.contracts import (
     ReviewResult,
 )
 
+from .reviewer_endpoint import ReviewerEndpointRunner
 from .audit import AgentInvocationMetadata
 from .catalog import (
     AgentKey,
@@ -259,7 +260,7 @@ class FoundryAgents:
 
             allow_preview=(
                 False
-                if definition.key in (AgentKey.AZURE_OPERATIONS, AgentKey.REVIEWER)
+                if definition.key == AgentKey.AZURE_OPERATIONS
                 else self._allow_preview
             ),
 
@@ -709,13 +710,13 @@ class FoundryAgents:
             definition
         )
 
-        agent = self._create_agent(
-            definition
+        runner = ReviewerEndpointRunner(
+            project_endpoint=self._project_endpoint,
+            credential=self._credential,
+            agent_name=definition.name,
+            agent_version=definition.version,
         )
-
-        adapter = ReviewAgentAdapter(
-            runner=agent
-        )
+        adapter = ReviewAgentAdapter(runner=runner)
 
         return await adapter.run(
             request

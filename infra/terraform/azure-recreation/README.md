@@ -5,7 +5,16 @@ Configuración modular preservada del ensamblado local 09 del 15 de noviembre de
 Azure todavía no está acreditada**. No ejecutar `apply` sobre este snapshot sin
 resolver las brechas de restauración y revisar un plan para el destino concreto.
 
-## Contenido
+## Actualización del reviewer en Sandbox A
+
+El inventario histórico de la tabla siguiente documenta el ensamblado 09.
+El archivo `modules/access/reviewer.tf` incorpora después tres recursos
+del sandbox: la definición del rol personalizado de lectura del agente y
+escritura de Responses, su asignación al proyecto y la asignación de Foundry
+Agent Consumer en `agent-reviewer-sbx`. Usa las direcciones de Terraform del
+estado de la plataforma y la identidad de comunicación que ya recibe el módulo.
+
+## Contenido del ensamblado 09
 
 | Módulo | Declaraciones de recursos |
 | --- | ---: |

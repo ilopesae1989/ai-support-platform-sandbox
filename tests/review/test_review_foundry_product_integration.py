@@ -174,7 +174,7 @@ class FakeResponse:
         self.text = text
 
 
-class CapturingFoundryAgent:
+class CapturingReviewerRunner:
     instances = []
     response_text = None
 
@@ -302,7 +302,7 @@ def test_run_review_rejects_wrong_request_before_agent_creation(
     creation_calls = []
 
     monkeypatch.setattr(
-        "src.agents.foundry_agents.FoundryAgent",
+        "src.agents.foundry_agents.ReviewerEndpointRunner",
         lambda **kwargs: (
             creation_calls.append(
                 kwargs
@@ -335,8 +335,8 @@ def test_run_review_returns_validated_review_result(
 
     request = _review_request()
 
-    CapturingFoundryAgent.instances = []
-    CapturingFoundryAgent.response_text = (
+    CapturingReviewerRunner.instances = []
+    CapturingReviewerRunner.response_text = (
         json.dumps(
             _result_payload(
                 request
@@ -345,8 +345,8 @@ def test_run_review_returns_validated_review_result(
     )
 
     monkeypatch.setattr(
-        "src.agents.foundry_agents.FoundryAgent",
-        CapturingFoundryAgent,
+        "src.agents.foundry_agents.ReviewerEndpointRunner",
+        CapturingReviewerRunner,
     )
 
     agents = FoundryAgents(
@@ -378,8 +378,8 @@ def test_run_review_uses_reviewer_v3_as_single_stateless_call(
 
     request = _review_request()
 
-    CapturingFoundryAgent.instances = []
-    CapturingFoundryAgent.response_text = (
+    CapturingReviewerRunner.instances = []
+    CapturingReviewerRunner.response_text = (
         json.dumps(
             _result_payload(
                 request
@@ -388,8 +388,8 @@ def test_run_review_uses_reviewer_v3_as_single_stateless_call(
     )
 
     monkeypatch.setattr(
-        "src.agents.foundry_agents.FoundryAgent",
-        CapturingFoundryAgent,
+        "src.agents.foundry_agents.ReviewerEndpointRunner",
+        CapturingReviewerRunner,
     )
 
     agents = FoundryAgents(
@@ -404,11 +404,11 @@ def test_run_review_uses_reviewer_v3_as_single_stateless_call(
     )
 
     assert len(
-        CapturingFoundryAgent.instances
+        CapturingReviewerRunner.instances
     ) == 1
 
     agent = (
-        CapturingFoundryAgent
+        CapturingReviewerRunner
         .instances[0]
     )
 
