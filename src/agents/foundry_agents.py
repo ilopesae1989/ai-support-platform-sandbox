@@ -228,6 +228,12 @@ class FoundryAgents:
         de Agent.run().
         """
 
+        version_headers = None
+        if self._allow_preview and definition.key in (
+            AgentKey.CLASSIFICATION, AgentKey.KNOWLEDGE, AgentKey.ALERT_TRIAGE
+        ):
+            version_headers = {"x-agent-version-override": definition.version}
+
         default_options = None
 
         if (
@@ -264,6 +270,7 @@ class FoundryAgents:
                 else self._allow_preview
             ),
 
+            default_headers=version_headers,
             default_options=(
                 default_options
             ),
