@@ -14,7 +14,7 @@ from src.config.release_identity import build_execution_affinity
 from src.persistence.azure_sql.checkpoint_storage import AzureSqlCheckpointStorage
 from src.persistence.azure_sql.connection_provider import AzureSqlManagedIdentitySettings, build_mssql_python_connection_factory
 from src.persistence.azure_sql.execution_store import AzureSqlExecutionStore
-from src.persistence.azure_sql.first_start_store import AzureSqlFirstStartStore
+from src.persistence.azure_sql.first_start_store import AzureSqlFirstStartStore, InvalidInboxEvent
 from src.persistence.azure_sql.pending_approval_store import AzureSqlPendingApprovalStore
 from src.runtime.execution_affinity import require_identifier
 from src.runtime.incident_continuation_codec import ContinuationPayloadCodec
@@ -32,11 +32,40 @@ class AlertWorker:
     conversation_id: str
 
     async def consume(self, execution_id=None):
-        if execution_id is None:
-            ready = await asyncio.to_thread(self.store.ready)
-            execution_id = ready[0] if ready else await asyncio.to_thread(self.store.next_pending_admission)
-            if execution_id is None:
-                return {"state":"idle"}
+        if execution_id is not None:
+            return await self._consume_id(execution_id)
+        ready = await asyncio.to_thread(self.store.ready)
+        if ready:
+            return await self._consume_id(ready[0])
+
+        invalid_count = 0
+        first_invalid = None
+        async for candidate in self._pending_ids():
+            try:
+                result = await self._consume_id(candidate)
+                break
+            except InvalidInboxEvent:
+                invalid_count += 1
+                first_invalid = first_invalid or candidate
+        else:
+            result = {"state": "invalid_pending" if invalid_count else "idle"}
+        if invalid_count:
+            result.update(invalid_pending_count=invalid_count, first_invalid_id=first_invalid)
+        return result
+
+    async def _pending_ids(self):
+        # Keep a finite scan even if new events continue to arrive.
+        through = await asyncio.to_thread(self.store.last_pending_id)
+        after = ""
+        while through is not None and after != through:
+            page = await asyncio.to_thread(self.store.pending_page, after, through)
+            if not page:
+                return
+            for execution_id in page:
+                yield execution_id
+            after = page[-1]
+
+    async def _consume_id(self, execution_id):
         require_identifier(execution_id, "execution_id")
         admission = await asyncio.to_thread(self.store.admit_inbox_alert, execution_id,
                                             configured_conversation_id=self.conversation_id)

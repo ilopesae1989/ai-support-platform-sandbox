@@ -120,6 +120,38 @@ def _normalized(payload):
     return alert
 
 
+def _outcome_for_alert(doc, alert):
+    validated = validate_outcome(doc, alert.alert_id)
+    if validated["kind"] == "initial_triage" and validated["request"]["source_severity"] != alert.source_severity:
+        raise ValueError("Stored source severity differs from the admitted alert.")
+    return validated
+
+
+class InvalidInboxEvent(ValueError):
+    """This persisted event needs correction before it can be admitted."""
+
+
+def _alert_from_envelope(key, identity_json, payload, installation):
+    try:
+        identity = _decode(identity_json)
+        alert = _normalized(payload)
+    except ValueError as exc:
+        raise InvalidInboxEvent("Invalid persisted event document.") from exc
+
+    if (not isinstance(identity, dict)
+            or bytes(key) != hashlib.sha256(identity_json.encode("utf-16le")).digest()
+            or identity.get("installation") != installation or identity.get("source") != alert.source
+            or not identity.get("occurrence") or identity.get("transition") != "Fired"
+            or not identity.get("source_instance")):
+        raise InvalidInboxEvent("Stored event identity does not match the admitted alert.")
+    if alert.source == "azure_monitor" and (
+        identity["occurrence"] != alert.alert_id.lower()
+        or alert.raw_attributes.get("monitorCondition") != identity["transition"]
+    ):
+        raise InvalidInboxEvent("Azure Monitor occurrence or transition differs from the normalized event.")
+    return alert
+
+
 class AzureSqlFirstStartStore:
     def __init__(self, *, connection_factory, execution_affinity):
         if not callable(connection_factory) or type(execution_affinity) is not ExecutionAffinity:
@@ -149,13 +181,7 @@ class AzureSqlFirstStartStore:
             if row is None:
                 raise LookupError("Inbox entry unavailable in this installation.")
             key, identity_json, payload, marked, recorded_id = row
-            identity = _decode(identity_json)
-            alert = _normalized(payload)
-            if (bytes(key) != hashlib.sha256(identity_json.encode("utf-16le")).digest()
-                    or identity.get("installation") != self._scope.installation_id
-                    or identity.get("source") != alert.source or not identity.get("occurrence")
-                    or identity.get("transition") != "Fired" or not identity.get("source_instance")):
-                raise ValueError("Stored event identity does not match the admitted alert.")
+            alert = _alert_from_envelope(key, identity_json, payload, self._scope.installation_id)
             if (marked is None) != (recorded_id is None):
                 raise ValueError("Inbox marker and E3 record disagree.")
             admitted = AdmittedIncidentWorkflowInput(alert=alert, conversation_id=configured_conversation_id,
@@ -171,6 +197,21 @@ class AzureSqlFirstStartStore:
                 ORDER BY execution_id""", {"installation": self._scope.installation_id})
             row = cursor.fetchone()
             return row[0] if row is not None else None
+
+    def last_pending_id(self):
+        with self._transaction() as cursor:
+            cursor.execute("""SELECT MAX(execution_id) FROM dbo.alert_inbox_v1
+                WHERE installation_id=%(installation)s AND admitted_at_utc IS NULL""",
+                {"installation": self._scope.installation_id})
+            return cursor.fetchone()[0]
+
+    def pending_page(self, after, through):
+        with self._transaction() as cursor:
+            cursor.execute("""SELECT TOP (32) execution_id FROM dbo.alert_inbox_v1
+                WHERE installation_id=%(installation)s AND admitted_at_utc IS NULL
+                  AND execution_id>%(after)s AND execution_id<=%(through)s ORDER BY execution_id""",
+                {"installation": self._scope.installation_id, "after": after, "through": through})
+            return [row[0] for row in cursor.fetchall()]
 
     def ready(self, after=None):
         """Stable keyset page. A new scan from the beginning sees late admissions."""
@@ -222,18 +263,18 @@ class AzureSqlFirstStartStore:
                 return StartDecision("reserved", admitted)
             if raw is None:
                 return StartDecision("unconfirmed", admitted)
-            outcome = validate_outcome(_decode(raw), admitted.alert.alert_id)
+            outcome = _outcome_for_alert(_decode(raw), admitted.alert)
             return StartDecision("recorded", admitted, outcome)
 
     def finish(self, eid, token, outcome):
         self._token(token)
         with self._transaction() as cursor:
             admitted, owner, raw = self._admitted(cursor, eid)
-            validate_outcome(outcome, admitted.alert.alert_id)
+            _outcome_for_alert(outcome, admitted.alert)
             if owner is None or str(owner).lower() != token:
                 raise ValueError("Different execution owner.")
             if raw is not None:
-                if validate_outcome(_decode(raw), admitted.alert.alert_id) != outcome:
+                if _outcome_for_alert(_decode(raw), admitted.alert) != outcome:
                     raise ValueError("A different outcome is already recorded.")
                 return
             encoded = json.dumps(outcome, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)

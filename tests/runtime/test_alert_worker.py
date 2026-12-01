@@ -1,6 +1,7 @@
 """Exercise the consumer from its process entry point and serialize actual graph checkpoints."""
 from dataclasses import replace
 from functools import partial
+import json
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -33,7 +34,7 @@ class Checkpoints(InMemoryCheckpointStorage):
         return await super().save(restored, *args, **kwargs)
 
 
-def worker(case, match, step, *, knowledge_id="same"):
+def worker(case, match, step, *, classification_id=None, knowledge_id="same", triage_changes=None):
     response = create_context(procedure_match=match, execution_eligible=step=="procedure_execution",
                               recommended_next_step=step, procedure_found=match!="none")
     calls = []
@@ -42,13 +43,13 @@ def worker(case, match, step, *, knowledge_id="same"):
         async def run_classification(self, prompt):
             assert case.alert.alert_id in prompt and case.worker.unconfirmed()==[case.eid]
             calls.append("classification")
-            return response.classification.model_copy(update={"alert_id":case.alert.alert_id})
+            return response.classification.model_copy(update={"alert_id":classification_id or case.alert.alert_id})
         async def run_knowledge(self, prompt):
             calls.append("knowledge")
             return response.knowledge.model_copy(update={"alert_id":case.alert.alert_id if knowledge_id=="same" else knowledge_id})
         async def run_alert_triage(self, prompt):
             calls.append("triage")
-            return response.triage
+            return response.triage.model_copy(update=triage_changes or {})
     return (app.AlertWorker(case.worker,partial(build_initial_triage_workflow,Agents(),case.scope,case.ledger),
                             Checkpoints(),"chat-from-installation"), calls)
 
@@ -62,23 +63,27 @@ async def test_worker_from_inbox_to_durable_outcome(case, match, step):
     assert (await w.consume(case.eid))==state
     assert (await w.consume())=={"state":"idle"}
     assert calls==["classification","knowledge","triage"] and w.checkpoints.roundtrips>=3
-    import json
     [(chat,raw)]=execute(case,"SELECT conversation_id,outcome_json FROM incident_workflow_starts")
     doc=validate_outcome(json.loads(raw),case.alert.alert_id)
     assert chat=="chat-from-installation" and doc["request"]["source_severity"]=="Sev1"
     result=doc["request"]["triage"]
+    assert result["source_severity"] == case.alert.source_severity
     assert result["recommended_next_step"]==step and result["procedure_match"]==match
     assert "corporate_criticality" in result and "criticality_source" in result
     assert (result["procedure"] is not None)==(match!="none")
 
 
 @pytest.mark.asyncio
-async def test_lost_or_mismatched_response_is_not_replayed(case):
-    w,calls=worker(case,"none","manual_analysis",knowledge_id="other")
+@pytest.mark.parametrize(("ids", "expected_calls"), [
+    ({"classification_id": "other"}, ["classification"]),
+    ({"knowledge_id": "other"}, ["classification", "knowledge"]),
+])
+async def test_lost_or_mismatched_response_is_not_replayed(case, ids, expected_calls):
+    w,calls=worker(case,"none","manual_analysis",**ids)
     with pytest.raises(Exception):await w.consume(case.eid)
     assert await w.consume()=={"state":"idle"}
     assert await w.consume(case.eid)=={"execution_id":case.eid,"state":"unconfirmed"}
-    assert calls==["classification","knowledge","triage"]
+    assert calls == expected_calls
     assert execute(case,"SELECT outcome_json FROM incident_workflow_starts")==[(None,)]
 
 
@@ -152,3 +157,100 @@ async def test_sdk_logged_checkpoint_failure_leaves_one_unconfirmed_start(case):
     assert case.worker.unconfirmed()==[case.eid] and case.worker.ready()==[]
     assert (await w.consume(case.eid))["state"]=="unconfirmed"
     assert execute(case,"SELECT outcome_json FROM incident_workflow_starts")==[(None,)]
+
+
+@pytest.mark.parametrize("changes", [
+    {"corporate_criticality": "high", "criticality_source": "corporate_matrix"},
+    {"corporate_criticality": "high", "criticality_source": "corporate_matrix", "source_documents": ["  "]},
+    {"criticality_source": "procedure"},
+])
+@pytest.mark.asyncio
+async def test_claim_without_document_is_not_recorded(case, changes):
+    w, _ = worker(case, "none", "manual_analysis", triage_changes=changes)
+    with pytest.raises(Exception):
+        await w.consume(case.eid)
+    assert case.worker.unconfirmed() == [case.eid]
+    assert execute(case, "SELECT outcome_json FROM incident_workflow_starts") == [(None,)]
+
+
+@pytest.mark.asyncio
+async def test_documented_matrix_does_not_require_a_procedure(case):
+    w, _ = worker(case, "none", "manual_analysis", triage_changes={
+        "corporate_criticality": "high", "criticality_source": "corporate_matrix",
+        "source_documents": ["Escalation Matrix v2"],
+    })
+    assert (await w.consume(case.eid))["state"] == "recorded"
+    [(raw,)] = execute(case, "SELECT outcome_json FROM incident_workflow_starts")
+    triage = json.loads(raw)["request"]["triage"]
+    assert triage["corporate_criticality"] == "high" and triage["procedure"] is None
+
+
+@pytest.mark.asyncio
+async def test_missing_source_severity_stays_missing(case):
+    alert = case.alert.model_copy(update={"source_severity": None})
+    execute(case, "UPDATE alert_inbox_v1 SET normalized_json=?", (alert.model_dump_json(),))
+    w, _ = worker(case, "none", "manual_analysis")
+    await w.consume(case.eid)
+    [(raw,)] = execute(case, "SELECT outcome_json FROM incident_workflow_starts")
+    request = json.loads(raw)["request"]
+    assert request["source_severity"] is None and request["triage"]["source_severity"] is None
+
+
+@pytest.mark.asyncio
+async def test_procedure_claim_requires_a_document_reference(case):
+    w, _ = worker(case, "exact", "procedure_execution", triage_changes={"source_documents": []})
+    with pytest.raises(Exception):
+        await w.consume(case.eid)
+    assert case.worker.unconfirmed() == [case.eid]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("both_fields", [False, True])
+async def test_contradictory_record_requires_reconciliation_without_rerunning(case, both_fields):
+    w, calls = worker(case, "none", "manual_analysis")
+    await w.consume(case.eid)
+    [(raw,)] = execute(case, "SELECT outcome_json FROM incident_workflow_starts")
+    doc = json.loads(raw)
+    doc["request"]["triage"]["source_severity"] = "Sev4"
+    if both_fields:
+        doc["request"]["source_severity"] = "Sev4"
+    execute(case, "UPDATE incident_workflow_starts SET outcome_json=?", (json.dumps(doc),))
+    with pytest.raises(ValueError, match="source severit"):
+        await w.consume(case.eid)
+    assert calls == ["classification", "knowledge", "triage"]
+    assert case.worker.ready() == []
+
+def add_invalid_entries(case, count):
+    from hashlib import sha256
+    [(raw,)] = execute(case, "SELECT identity_json FROM alert_inbox_v1 WHERE execution_id=?", (case.eid,))
+    for index in range(count):
+        eid = f"a-invalid-{index:03d}"
+        identity = json.dumps(dict(json.loads(raw), occurrence=eid))
+        execute(case, "INSERT INTO alert_inbox_v1 VALUES (?,?,?,?,?,NULL)",
+                (eid, case.scope.installation_id, "{}", identity, sha256(identity.encode("utf-16le")).digest()))
+
+
+@pytest.mark.asyncio
+async def test_poll_skips_invalid_pending_events_across_pages_and_reports_them(case):
+    add_invalid_entries(case, 33)
+    w, calls = worker(case, "none", "manual_analysis")
+    response = await w.consume()
+    assert response["state"] == "recorded" and response["execution_id"] == case.eid
+    assert response["invalid_pending_count"] == 33 and response["first_invalid_id"] == "a-invalid-000"
+    assert calls == ["classification", "knowledge", "triage"]
+    assert execute(case, "SELECT COUNT(*) FROM alert_inbox_v1 WHERE admitted_at_utc IS NULL") == [(33,)]
+    assert await w.consume() == {"state": "invalid_pending", "invalid_pending_count": 33,
+                                 "first_invalid_id": "a-invalid-000"}
+    with pytest.raises(ValueError):
+        await w.consume("a-invalid-000")
+
+
+@pytest.mark.asyncio
+async def test_poll_propagates_database_failure_without_skipping(case, monkeypatch):
+    w, calls = worker(case, "none", "manual_analysis")
+    def unavailable(*args, **kwargs):
+        raise ConnectionError("SQL unavailable")
+    monkeypatch.setattr(case.worker, "admit_inbox_alert", unavailable)
+    with pytest.raises(ConnectionError, match="SQL unavailable"):
+        await w.consume()
+    assert calls == [] and case.worker.ready() == []

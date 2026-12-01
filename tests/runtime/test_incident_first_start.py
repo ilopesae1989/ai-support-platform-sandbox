@@ -239,3 +239,16 @@ async def test_lost_confirmation_on_finish(case, monkeypatch, committed):
     result = await run_first_triage(execution_id=case.eid, **opts)
     assert result.state == ("recorded" if committed else "unconfirmed")
     assert runs == [1]
+
+
+@pytest.mark.parametrize("change", ["different_occurrence", "different_transition"])
+def test_azure_monitor_envelope_must_identify_the_normalized_event(case, change):
+    update = ({"alert_id": "other-incident"} if change == "different_occurrence" else
+              {"raw_attributes": {**case.alert.raw_attributes, "monitorCondition": "Resolved"}})
+    alert = case.alert.model_copy(update=update)
+    execute(case, "UPDATE alert_inbox_v1 SET normalized_json=?", (alert.model_dump_json(),))
+    with pytest.raises(ValueError):
+        case.admit()
+    assert execute(case, "SELECT admitted_at_utc FROM alert_inbox_v1") == [(None,)]
+    assert execute(case, "SELECT execution_id FROM incident_executions") == []
+    assert case.worker.ready() == []
