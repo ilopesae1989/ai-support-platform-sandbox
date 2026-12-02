@@ -47,9 +47,9 @@ def worker(case, match, step, *, classification_id=None, knowledge_id="same", tr
         async def run_knowledge(self, prompt):
             calls.append("knowledge")
             return response.knowledge.model_copy(update={"alert_id":case.alert.alert_id if knowledge_id=="same" else knowledge_id})
-        async def run_alert_triage(self, prompt):
+        async def run_alert_triage_with_response(self, prompt):
             calls.append("triage")
-            return response.triage.model_copy(update=triage_changes or {})
+            return response.triage.model_copy(update=triage_changes or {}), None
     return (app.AlertWorker(case.worker,partial(build_initial_triage_workflow,Agents(),case.scope,case.ledger),
                             Checkpoints(),"chat-from-installation"), calls)
 
@@ -68,7 +68,12 @@ async def test_worker_from_inbox_to_durable_outcome(case, match, step):
     assert chat=="chat-from-installation" and doc["request"]["source_severity"]=="Sev1"
     result=doc["request"]["triage"]
     assert result["source_severity"] == case.alert.source_severity
-    assert result["recommended_next_step"]==step and result["procedure_match"]==match
+    if step == "procedure_execution":
+        assert result["recommended_next_step"] == "knowledge_review" and result["procedure_match"] == "partial"
+        assert doc["request"]["procedure_evidence"] == {"proposed_route": step, "reason": "missing_policy"}
+    else:
+        assert result["recommended_next_step"] == step and result["procedure_match"] == match
+        assert "procedure_evidence" not in doc["request"]
     assert "corporate_criticality" in result and "criticality_source" in result
     assert (result["procedure"] is not None)==(match!="none")
 
@@ -165,24 +170,35 @@ async def test_sdk_logged_checkpoint_failure_leaves_one_unconfirmed_start(case):
     {"criticality_source": "procedure"},
 ])
 @pytest.mark.asyncio
-async def test_claim_without_document_is_not_recorded(case, changes):
+async def test_unverified_criticality_is_recorded_as_unknown(case, changes):
     w, _ = worker(case, "none", "manual_analysis", triage_changes=changes)
-    with pytest.raises(Exception):
-        await w.consume(case.eid)
-    assert case.worker.unconfirmed() == [case.eid]
-    assert execute(case, "SELECT outcome_json FROM incident_workflow_starts") == [(None,)]
-
-
-@pytest.mark.asyncio
-async def test_documented_matrix_does_not_require_a_procedure(case):
-    w, _ = worker(case, "none", "manual_analysis", triage_changes={
-        "corporate_criticality": "high", "criticality_source": "corporate_matrix",
-        "source_documents": ["Escalation Matrix v2"],
-    })
     assert (await w.consume(case.eid))["state"] == "recorded"
     [(raw,)] = execute(case, "SELECT outcome_json FROM incident_workflow_starts")
     triage = json.loads(raw)["request"]["triage"]
-    assert triage["corporate_criticality"] == "high" and triage["procedure"] is None
+    assert triage["source_severity"] == case.alert.source_severity
+    assert (triage["corporate_criticality"], triage["criticality_source"]) == ("unknown", "unknown")
+
+
+@pytest.mark.asyncio
+async def test_historical_matrix_result_is_replayed_without_reassessment(case):
+    w, calls = worker(case, "none", "manual_analysis", triage_changes={
+        "corporate_criticality": "high", "criticality_source": "corporate_matrix",
+        "source_documents": ["Escalation Matrix v2"],
+    })
+    first = await w.consume(case.eid)
+    assert first["state"] == "recorded"
+    [(raw,)] = execute(case, "SELECT outcome_json FROM incident_workflow_starts")
+    doc = json.loads(raw)
+    triage = doc["request"]["triage"]
+    assert triage["procedure"] is None
+    assert (triage["corporate_criticality"], triage["criticality_source"]) == ("unknown", "unknown")
+    # Emulate an outcome already persisted by the preceding release.
+    triage.update(corporate_criticality="high", criticality_source="corporate_matrix")
+    historical = json.dumps(doc)
+    execute(case, "UPDATE incident_workflow_starts SET outcome_json=?", (historical,))
+    assert await w.consume(case.eid) == first
+    assert calls == ["classification", "knowledge", "triage"]
+    assert execute(case, "SELECT outcome_json FROM incident_workflow_starts") == [(historical,)]
 
 
 @pytest.mark.asyncio
@@ -199,9 +215,11 @@ async def test_missing_source_severity_stays_missing(case):
 @pytest.mark.asyncio
 async def test_procedure_claim_requires_a_document_reference(case):
     w, _ = worker(case, "exact", "procedure_execution", triage_changes={"source_documents": []})
-    with pytest.raises(Exception):
-        await w.consume(case.eid)
-    assert case.worker.unconfirmed() == [case.eid]
+    assert (await w.consume(case.eid))["state"] == "recorded"
+    [(raw,)] = execute(case, "SELECT outcome_json FROM incident_workflow_starts")
+    result = json.loads(raw)["request"]["triage"]
+    assert result["recommended_next_step"] == "knowledge_review" and not result["execution_eligible"]
+
 
 
 @pytest.mark.asyncio

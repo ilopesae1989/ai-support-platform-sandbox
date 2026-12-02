@@ -228,6 +228,12 @@ class FoundryAgents:
         de Agent.run().
         """
 
+        version_headers = None
+        if self._allow_preview and definition.key in (
+            AgentKey.CLASSIFICATION, AgentKey.KNOWLEDGE, AgentKey.ALERT_TRIAGE
+        ):
+            version_headers = {"x-agent-version-override": definition.version}
+
         default_options = None
 
         if (
@@ -264,6 +270,7 @@ class FoundryAgents:
                 else self._allow_preview
             ),
 
+            default_headers=version_headers,
             default_options=(
                 default_options
             ),
@@ -498,6 +505,11 @@ class FoundryAgents:
         efectiva del catálogo.
         """
 
+        result, _ = await self.run_alert_triage_with_response(message)
+        return result
+
+    async def run_alert_triage_with_response(self, message: str):
+        """Return the validated result and its invocation-local SDK response."""
         definition = self.get_definition(
             AgentKey.ALERT_TRIAGE
         )
@@ -523,11 +535,7 @@ class FoundryAgents:
         )
 
         try:
-            return (
-                AlertTriageResult.model_validate(
-                    payload
-                )
-            )
+            return AlertTriageResult.model_validate(payload), response
 
         except ValidationError as exc:
             raise RuntimeError(

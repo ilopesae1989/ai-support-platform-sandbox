@@ -84,6 +84,7 @@ class AlertWorker:
 def first_start_checkpoint_types():
     return admitted_incident_checkpoint_allowed_types() | {
         "src.workflows.incident_resolution.initial_triage:InitialTriageAssessment",
+        "src.workflows.incident_resolution.triage_evidence:ProcedureEvidenceDecision",
         "pydantic_core._pydantic_core:TzInfo",  # JSON-rehydrated alert timestamps with an offset.
     }
 
@@ -108,7 +109,8 @@ def build_alert_worker(environment):
                     payload_codec=ContinuationPayloadCodec(invocation_type=AuthorizedApprovalInvocation),
                     approval_store=AzureSqlPendingApprovalStore(connection_factory=connect))
     return AlertWorker(AzureSqlFirstStartStore(connection_factory=connect, execution_affinity=scope),
-                       partial(build_initial_triage_workflow, agents, scope, executions),
+                       partial(build_initial_triage_workflow, agents, scope, executions,
+                               evidence_policy=procedures.triage_evidence_policy()),
                        AzureSqlCheckpointStorage(connection_factory=connect, allowed_checkpoint_types=sorted(first_start_checkpoint_types())),
                        conversation)
 

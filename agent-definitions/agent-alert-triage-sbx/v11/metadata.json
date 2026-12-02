@@ -1,0 +1,14 @@
+{
+  "agent_key": "alert_triage",
+  "agent_name": "agent-alert-triage-sbx",
+  "definition_sha256": "21a4969fa01fcb082029e13b5459e3542c9ed4feeaf65ffbf55f9da956a23b9d",
+  "instructions_sha256": "7EC4E9554851B64003D5B1B56066BCFE267F3C7C1B13B49634708D54F5B1F2F1",
+  "instructions_source": "Microsoft Foundry Agent Service",
+  "knowledge_base": "kb-icenter-support-sbx",
+  "model": "gpt-5-mini-sbx",
+  "role": "alert_triage",
+  "source_control_purpose": "desired_agent_configuration",
+  "status": "published",
+  "tool_count": 1,
+  "version": "11"
+}

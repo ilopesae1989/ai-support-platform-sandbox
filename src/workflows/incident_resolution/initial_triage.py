@@ -1,13 +1,15 @@
 """Initial alert assessment, ending before procedure or channel dispatch."""
 from typing import Never
+from functools import partial
 
 from agent_framework import Executor, WorkflowBuilder, WorkflowContext, handler
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from src.agents.contracts import AlertTriageResult
 from src.workflows.incident_resolution.executors.classification import ClassificationExecutor
 from src.workflows.incident_resolution.executors.knowledge import KnowledgeExecutor
 from src.workflows.incident_resolution.executors.triage import AlertTriageExecutor
+from .triage_evidence import ProcedureEvidenceDecision, verify_preparation
 from src.workflows.incident_resolution.models import (
     ClassifiedAlertContext, KnowledgeEnrichedAlertContext, TriagedAlertContext,
 )
@@ -16,12 +18,14 @@ from src.workflows.incident_resolution.routing import (
 )
 
 
+
 class InitialTriageAssessment(BaseModel):
     """Source severity and identity are taken from the admitted event."""
     model_config = ConfigDict(extra="forbid", frozen=True)
     alert_id: str
     source_severity: str | None
     triage: AlertTriageResult
+    procedure_evidence: ProcedureEvidenceDecision | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def check_source_fields(self):
@@ -30,7 +34,15 @@ class InitialTriageAssessment(BaseModel):
         claims_document = (self.triage.procedure_found
                            or self.triage.criticality_source != "unknown"
                            or self.triage.corporate_criticality != "unknown")
-        if claims_document and not any(ref.strip() for ref in self.triage.source_documents):
+        negative = self.procedure_evidence is not None and self.procedure_evidence.reason != "supported"
+        if self.procedure_evidence is not None:
+            expected_route = "knowledge_review" if negative else "procedure_execution"
+            expected_eligibility = not negative
+            if self.triage.recommended_next_step != expected_route or self.triage.execution_eligible != expected_eligibility:
+                raise ValueError("Stored triage disagrees with its evidence decision.")
+        needs_reference = claims_document and (not negative
+            or self.triage.criticality_source != "unknown" or self.triage.corporate_criticality != "unknown")
+        if needs_reference and not any(ref.strip() for ref in self.triage.source_documents):
             raise ValueError("A procedure or corporate criticality requires a document reference.")
         return self
 
@@ -57,19 +69,20 @@ class RecordAssessment(Executor):
             raise ValueError("Triage did not select a supported route.")
         assessment = InitialTriageAssessment(
             alert_id=alert.alert_id,
+            procedure_evidence=getattr(message, "procedure_evidence", None),
             source_severity=alert.source_severity,
             triage=message.triage.model_copy(update={"source_severity": alert.source_severity}),
         )
         await ctx.yield_output(assessment)
 
 
-def build_initial_triage_workflow(agents, affinity, execution_store):
+def build_initial_triage_workflow(agents, affinity, execution_store, *, evidence_policy=None):
     if agents.deployment_fingerprint != affinity.foundry_sha256:
         raise ValueError("First-start agents differ from the admission configuration.")
     classification = ClassificationExecutor(agents, id="first-start-" + affinity.fingerprint,
                                            execution_affinity=affinity, execution_store=execution_store)
     knowledge = KnowledgeExecutor(agents=agents)
-    triage = AlertTriageExecutor(agents=agents)
+    triage = AlertTriageExecutor(agents=agents, assess_preparation=partial(verify_preparation, policy=evidence_policy))
     terminal = RecordAssessment(id="record_triage")
     return (WorkflowBuilder(start_executor=classification, name="incident-initial-triage", output_from=[terminal])
             .add_edge(classification, knowledge, condition=classification_matches_alert)

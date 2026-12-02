@@ -37,18 +37,21 @@ class AlertTriageExecutor(Executor):
     No realiza HITL.
     No llama a MCP.
     No decide el routing del workflow.
-    No modifica el resultado del agente.
+    En el primer triaje aplica la política documental configurada por el workflow.
     """
 
     def __init__(
         self,
         agents: FoundryAgents,
+        *,
+        assess_preparation=None,
     ) -> None:
         super().__init__(
             id="alert_triage"
         )
 
         self._agents = agents
+        self._assess_preparation = assess_preparation
 
     @handler
     async def triage_alert(
@@ -62,15 +65,19 @@ class AlertTriageExecutor(Executor):
             context
         )
 
-        result = await self._agents.run_alert_triage(
-            prompt
-        )
+        evidence = None
+        if self._assess_preparation is None:
+            result = await self._agents.run_alert_triage(prompt)
+        else:
+            result, response = await self._agents.run_alert_triage_with_response(prompt)
+            result, evidence = self._assess_preparation(result, response, context.alert)
 
         triaged_context = TriagedAlertContext(
             alert=context.alert,
             classification=context.classification,
             knowledge=context.knowledge,
             triage=result,
+            procedure_evidence=evidence,
         )
 
         safe_communication_context = (
