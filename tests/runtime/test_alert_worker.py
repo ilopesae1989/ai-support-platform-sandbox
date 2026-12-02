@@ -170,24 +170,35 @@ async def test_sdk_logged_checkpoint_failure_leaves_one_unconfirmed_start(case):
     {"criticality_source": "procedure"},
 ])
 @pytest.mark.asyncio
-async def test_claim_without_document_is_not_recorded(case, changes):
+async def test_unverified_criticality_is_recorded_as_unknown(case, changes):
     w, _ = worker(case, "none", "manual_analysis", triage_changes=changes)
-    with pytest.raises(Exception):
-        await w.consume(case.eid)
-    assert case.worker.unconfirmed() == [case.eid]
-    assert execute(case, "SELECT outcome_json FROM incident_workflow_starts") == [(None,)]
-
-
-@pytest.mark.asyncio
-async def test_documented_matrix_does_not_require_a_procedure(case):
-    w, _ = worker(case, "none", "manual_analysis", triage_changes={
-        "corporate_criticality": "high", "criticality_source": "corporate_matrix",
-        "source_documents": ["Escalation Matrix v2"],
-    })
     assert (await w.consume(case.eid))["state"] == "recorded"
     [(raw,)] = execute(case, "SELECT outcome_json FROM incident_workflow_starts")
     triage = json.loads(raw)["request"]["triage"]
-    assert triage["corporate_criticality"] == "high" and triage["procedure"] is None
+    assert triage["source_severity"] == case.alert.source_severity
+    assert (triage["corporate_criticality"], triage["criticality_source"]) == ("unknown", "unknown")
+
+
+@pytest.mark.asyncio
+async def test_historical_matrix_result_is_replayed_without_reassessment(case):
+    w, calls = worker(case, "none", "manual_analysis", triage_changes={
+        "corporate_criticality": "high", "criticality_source": "corporate_matrix",
+        "source_documents": ["Escalation Matrix v2"],
+    })
+    first = await w.consume(case.eid)
+    assert first["state"] == "recorded"
+    [(raw,)] = execute(case, "SELECT outcome_json FROM incident_workflow_starts")
+    doc = json.loads(raw)
+    triage = doc["request"]["triage"]
+    assert triage["procedure"] is None
+    assert (triage["corporate_criticality"], triage["criticality_source"]) == ("unknown", "unknown")
+    # Emulate an outcome already persisted by the preceding release.
+    triage.update(corporate_criticality="high", criticality_source="corporate_matrix")
+    historical = json.dumps(doc)
+    execute(case, "UPDATE incident_workflow_starts SET outcome_json=?", (historical,))
+    assert await w.consume(case.eid) == first
+    assert calls == ["classification", "knowledge", "triage"]
+    assert execute(case, "SELECT outcome_json FROM incident_workflow_starts") == [(historical,)]
 
 
 @pytest.mark.asyncio

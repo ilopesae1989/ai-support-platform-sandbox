@@ -1,27 +1,67 @@
-"""Verify documentary support for preparation in the first-start alert workflow."""
+"""Verify procedure preparation and corporate criticality against invocation-local evidence."""
 from dataclasses import dataclass
 from hashlib import sha256
 import json
 from typing import Annotated, Literal
 from urllib.parse import quote
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from src.agents.contracts import AlertTriageResult
+from src.agents.contracts import AlertTriageResult, CorporateCriticality, CriticalitySource
 from src.workflows.incident_resolution.alert_models import AlertSource, IncidentOrigin, NormalizedAlert
 
 
-class ReviewedPassage(BaseModel):
-    """The installation owner has reviewed this passage for this event and procedure."""
+class ReviewedEventPassage(BaseModel):
+    """A passage reviewed by the installation owner for a specific event."""
     model_config = ConfigDict(extra="forbid", frozen=True, str_min_length=1)
     source: AlertSource
     incident_origin: IncidentOrigin
     event_name: str
     event_description: str
-    procedure_id: str
-    procedure_version: str | None
     document_url: str
     snippet_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+    def matches_event(self, alert: NormalizedAlert) -> bool:
+        return (self.source == alert.source and self.incident_origin == alert.incident_origin
+                and self.event_name == alert.name and self.event_description == alert.description)
+
+    @property
+    def passage_key(self) -> tuple[str, str]:
+        return _encoded_url(self.document_url), self.snippet_sha256
+
+
+class ReviewedPassage(ReviewedEventPassage):
+    """The passage documents a step for this event and procedure."""
+    procedure_id: str
+    procedure_version: str | None
+
+
+class ReviewedCriticality(ReviewedEventPassage):
+    """The passage explicitly assigns this corporate level to the applicable alert."""
+    corporate_criticality: CorporateCriticality
+    criticality_source: CriticalitySource
+    source_severity: str | None
+    environment: str | None
+    procedure_id: str | None = None
+    procedure_version: str | None = None
+
+    @model_validator(mode="after")
+    def check_claim(self):
+        if self.corporate_criticality == "unknown" or self.criticality_source == "unknown":
+            raise ValueError("A reviewed criticality requires an explicit level and source.")
+        if self.criticality_source == "procedure":
+            if self.procedure_id is None:
+                raise ValueError("A procedure criticality must identify its procedure.")
+        elif self.procedure_id is not None or self.procedure_version is not None:
+            raise ValueError("A matrix rule cannot declare procedure fields.")
+        return self
+
+    def applies_to(self, alert, procedure):
+        return (self.matches_event(alert) and self.source_severity == alert.source_severity
+                and self.environment == alert.environment
+                and (self.criticality_source != "procedure" or
+                     (procedure is not None and self.procedure_id == procedure.id
+                      and self.procedure_version == procedure.version)))
 
 
 class TriageEvidencePolicy(BaseModel):
@@ -29,6 +69,7 @@ class TriageEvidencePolicy(BaseModel):
     server_label: str
     tool_name: str
     reviewed_passages: tuple[ReviewedPassage, ...]
+    reviewed_criticalities: tuple[ReviewedCriticality, ...] = ()
 
 
 class ProcedureEvidenceDecision(BaseModel):
@@ -61,15 +102,19 @@ def _encoded_url(value):
 def _retrieved(response, policy):
     # The pinned SDK nests the original Responses object inside ChatResponse.
     native = getattr(getattr(response, "raw_representation", None), "raw_representation", None)
-    if (getattr(native, "status", None) != "completed" or not native.id
+    if (getattr(native, "status", None) != "completed" or not getattr(native, "id", None)
             or native.id != getattr(response, "response_id", None)):
         return None
-    calls = [item for item in native.output if item.type == "mcp_call"]
+    output = getattr(native, "output", None)
+    if not isinstance(output, (list, tuple)):
+        return None
+    calls = [item for item in output if getattr(item, "type", None) == "mcp_call"]
     if len(calls) != 1:
         return None
     call = calls[0]
-    if (call.name != policy.tool_name or call.server_label != policy.server_label
-            or call.status != "completed" or call.error or not isinstance(call.output, str)):
+    if (getattr(call, "name", None) != policy.tool_name or getattr(call, "server_label", None) != policy.server_label
+            or getattr(call, "status", None) != "completed" or getattr(call, "error", None)
+            or not isinstance(getattr(call, "output", None), str)):
         return None
     try:
         docs = json.loads(call.output, object_pairs_hook=_unique_keys)["documents"]
@@ -91,35 +136,57 @@ def _retrieved(response, policy):
         return None
 
 
+def _verify_criticality(triage, alert, policy, passages, cited_keys):
+    if triage.corporate_criticality == "unknown" and triage.criticality_source == "unknown":
+        return triage
+    if policy is not None and cited_keys:
+        returned_keys = {(p.url, p.digest) for p in passages}
+        applicable = [rule for rule in policy.reviewed_criticalities
+                      if rule.applies_to(alert, triage.procedure) and rule.passage_key in returned_keys]
+        # An uncited conflicting level in the same retrieval also requires review.
+        levels = {rule.corporate_criticality for rule in applicable}
+        if levels == {triage.corporate_criticality} and any(
+            rule.criticality_source == triage.criticality_source and rule.passage_key in cited_keys
+            for rule in applicable
+        ):
+            return triage
+    return triage.model_copy(update={"corporate_criticality": "unknown", "criticality_source": "unknown"})
+
+
 def verify_preparation(triage: AlertTriageResult, response, alert: NormalizedAlert,
                        policy: TriageEvidencePolicy | None):
-    if triage.recommended_next_step != "procedure_execution":
+    """Check each corporate criticality claim, then assess a proposed procedure if present."""
+    preparing = triage.recommended_next_step == "procedure_execution"
+    if not preparing and triage.corporate_criticality == "unknown" and triage.criticality_source == "unknown":
         return triage, None
-    reason = "missing_policy"
+
+    passages = _retrieved(response, policy) if policy is not None else None
     resolved = {}
-    if policy is not None:
-        passages = _retrieved(response, policy)
+    if passages:
+        for ref in triage.source_documents:
+            matches = [p for p in passages if ref in (p.item_id, p.uid)]
+            if len(matches) == 1:
+                resolved[ref] = matches[0]
+    cited_keys = {(p.url, p.digest) for p in resolved.values()}
+    triage = _verify_criticality(triage, alert, policy, passages, cited_keys)
+    if not preparing:
+        return triage, None
+
+    if policy is None:
+        reason = "missing_policy"
+    elif passages is None:
         reason = "unavailable_evidence"
-        if passages is not None:
-            for ref in triage.source_documents:
-                matches = [p for p in passages if ref in (p.item_id, p.uid)]
-                if len(matches) == 1:
-                    resolved[ref] = matches[0]
-            reason = "unresolved_citation"
-            if resolved and all(ref in resolved for ref in triage.source_documents):
-                reason = "unsupported_event_or_step"
-                for rule in policy.reviewed_passages:
-                    if (rule.source == alert.source and rule.incident_origin == alert.incident_origin
-                            and rule.event_name == alert.name and rule.event_description == alert.description
-                            and rule.procedure_id == triage.procedure.id
-                            and rule.procedure_version == triage.procedure.version
-                            and any(p.url == _encoded_url(rule.document_url)
-                                    and p.digest == rule.snippet_sha256 for p in resolved.values())):
-                        return triage, ProcedureEvidenceDecision(reason="supported")
+    elif not resolved or not all(ref in resolved for ref in triage.source_documents):
+        reason = "unresolved_citation"
+    elif any(rule.matches_event(alert) and rule.procedure_id == triage.procedure.id
+             and rule.procedure_version == triage.procedure.version and rule.passage_key in cited_keys
+             for rule in policy.reviewed_passages):
+        return triage, ProcedureEvidenceDecision(reason="supported")
+    else:
+        reason = "unsupported_event_or_step"
+
     updated = triage.model_dump()
     updated.update(recommended_next_step="knowledge_review", execution_eligible=False,
                    knowledge_coverage="partial", procedure_match="partial", source_documents=list(resolved),
                    missing_context=[*triage.missing_context, "Falta una cita verificable que respalde la actuación para este evento."])
-    if not resolved:
-        updated.update(corporate_criticality="unknown", criticality_source="unknown")
     return AlertTriageResult.model_validate(updated), ProcedureEvidenceDecision(reason=reason)
