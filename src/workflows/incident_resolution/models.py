@@ -9,6 +9,7 @@ from src.agents.contracts import (
     ProcedureExecutionResult,
 )
 
+from .triage_evidence import ProcedureEvidenceDecision
 from src.workflows.incident_resolution.alert_models import (
     NormalizedAlert,
 )
@@ -29,11 +30,13 @@ class KnowledgeEnrichedAlertContext(BaseModel):
     knowledge: KnowledgeResult
 
 
+
 class TriagedAlertContext(BaseModel):
     alert: NormalizedAlert
     classification: ClassificationResult
     knowledge: KnowledgeResult
     triage: AlertTriageResult
+    procedure_evidence: ProcedureEvidenceDecision | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ExecutionIdentity(BaseModel):

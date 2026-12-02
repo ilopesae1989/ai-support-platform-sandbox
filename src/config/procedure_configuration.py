@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 
+from src.workflows.incident_resolution.triage_evidence import TriageEvidencePolicy
 from src.runtime.execution_affinity import canonical_digest, require_digest
 from src.workflows.incident_resolution.capability_registry import build_default_capability_registry
 from src.workflows.incident_resolution.procedure_catalog import parse_procedure_catalog
@@ -71,11 +72,12 @@ class ProcedureConfiguration:
             raise ValueError("Procedure digest and snapshot must be supplied together.")
         if self._documents is not None:
             require_digest(self.manifest_sha256, "procedure manifest")
-            if (type(self._documents) is not tuple or len(self._documents) != 4
+            if (type(self._documents) is not tuple
                     or any(type(item) is not tuple or len(item) != 2 or type(item[0]) is not str
                            or type(item[1]) is not bytes or not item[1] or len(item[1]) > 1048576
                            for item in self._documents)
-                    or {item[0] for item in self._documents} != _KINDS):
+                    or len(dict(self._documents)) != len(self._documents)
+                    or set(dict(self._documents)) not in (_KINDS, _KINDS | {"evidence"})):
                 raise ValueError("An immutable complete procedure snapshot is required.")
 
     @property
@@ -85,6 +87,10 @@ class ProcedureConfiguration:
         return canonical_digest({"schema_version": "procedure-snapshot-v1", "documents": {
             kind: hashlib.sha256(raw).hexdigest() for kind, raw in self._documents
         }})
+
+    def triage_evidence_policy(self):
+        raw = dict(self._documents or ()).get("evidence")
+        return TriageEvidencePolicy.model_validate(_decode(raw)) if raw is not None else None
 
     def workflow_options(self):
         """Historical composition retains the injected instances and call shape."""
@@ -115,8 +121,10 @@ def build_procedure_configuration(environment):
         raise ValueError("Procedure manifest digest mismatch.")
     payload = _decode(raw)
     if (type(payload) is not dict or set(payload) != {"schema_version", "files"}
-            or payload["schema_version"] != "1.0" or type(payload["files"]) is not dict
-            or set(payload["files"]) != {"catalog", "governance", "bindings"}):
+            or type(payload["files"]) is not dict
+            or (payload["schema_version"], set(payload["files"])) not in (
+                ("1.0", {"catalog", "governance", "bindings"}),
+                ("1.1", {"catalog", "governance", "bindings", "evidence"}))):
         raise ValueError("Procedure manifest schema mismatch.")
     documents = {}
     for kind, item in payload["files"].items():

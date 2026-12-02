@@ -47,9 +47,9 @@ def worker(case, match, step, *, classification_id=None, knowledge_id="same", tr
         async def run_knowledge(self, prompt):
             calls.append("knowledge")
             return response.knowledge.model_copy(update={"alert_id":case.alert.alert_id if knowledge_id=="same" else knowledge_id})
-        async def run_alert_triage(self, prompt):
+        async def run_alert_triage_with_response(self, prompt):
             calls.append("triage")
-            return response.triage.model_copy(update=triage_changes or {})
+            return response.triage.model_copy(update=triage_changes or {}), None
     return (app.AlertWorker(case.worker,partial(build_initial_triage_workflow,Agents(),case.scope,case.ledger),
                             Checkpoints(),"chat-from-installation"), calls)
 
@@ -68,7 +68,12 @@ async def test_worker_from_inbox_to_durable_outcome(case, match, step):
     assert chat=="chat-from-installation" and doc["request"]["source_severity"]=="Sev1"
     result=doc["request"]["triage"]
     assert result["source_severity"] == case.alert.source_severity
-    assert result["recommended_next_step"]==step and result["procedure_match"]==match
+    if step == "procedure_execution":
+        assert result["recommended_next_step"] == "knowledge_review" and result["procedure_match"] == "partial"
+        assert doc["request"]["procedure_evidence"] == {"proposed_route": step, "reason": "missing_policy"}
+    else:
+        assert result["recommended_next_step"] == step and result["procedure_match"] == match
+        assert "procedure_evidence" not in doc["request"]
     assert "corporate_criticality" in result and "criticality_source" in result
     assert (result["procedure"] is not None)==(match!="none")
 
@@ -199,9 +204,11 @@ async def test_missing_source_severity_stays_missing(case):
 @pytest.mark.asyncio
 async def test_procedure_claim_requires_a_document_reference(case):
     w, _ = worker(case, "exact", "procedure_execution", triage_changes={"source_documents": []})
-    with pytest.raises(Exception):
-        await w.consume(case.eid)
-    assert case.worker.unconfirmed() == [case.eid]
+    assert (await w.consume(case.eid))["state"] == "recorded"
+    [(raw,)] = execute(case, "SELECT outcome_json FROM incident_workflow_starts")
+    result = json.loads(raw)["request"]["triage"]
+    assert result["recommended_next_step"] == "knowledge_review" and not result["execution_eligible"]
+
 
 
 @pytest.mark.asyncio

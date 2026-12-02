@@ -505,6 +505,11 @@ class FoundryAgents:
         efectiva del catálogo.
         """
 
+        result, _ = await self.run_alert_triage_with_response(message)
+        return result
+
+    async def run_alert_triage_with_response(self, message: str):
+        """Return the validated result and its invocation-local SDK response."""
         definition = self.get_definition(
             AgentKey.ALERT_TRIAGE
         )
@@ -530,11 +535,7 @@ class FoundryAgents:
         )
 
         try:
-            return (
-                AlertTriageResult.model_validate(
-                    payload
-                )
-            )
+            return AlertTriageResult.model_validate(payload), response
 
         except ValidationError as exc:
             raise RuntimeError(
