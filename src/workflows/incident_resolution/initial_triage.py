@@ -81,8 +81,12 @@ def build_initial_triage_workflow(agents, affinity, execution_store, *, evidence
         raise ValueError("First-start agents differ from the admission configuration.")
     classification = ClassificationExecutor(agents, id="first-start-" + affinity.fingerprint,
                                            execution_affinity=affinity, execution_store=execution_store)
-    knowledge = KnowledgeExecutor(agents=agents)
-    triage = AlertTriageExecutor(agents=agents, assess_preparation=partial(verify_preparation, policy=evidence_policy))
+    knowledge_policy = evidence_policy.knowledge if evidence_policy is not None else None
+    knowledge = KnowledgeExecutor(agents=agents, evidence_policy=knowledge_policy)
+    triage = AlertTriageExecutor(
+        agents=agents, knowledge_policy=knowledge_policy,
+        assess_preparation=partial(verify_preparation, policy=evidence_policy),
+    )
     terminal = RecordAssessment(id="record_triage")
     return (WorkflowBuilder(start_executor=classification, name="incident-initial-triage", output_from=[terminal])
             .add_edge(classification, knowledge, condition=classification_matches_alert)

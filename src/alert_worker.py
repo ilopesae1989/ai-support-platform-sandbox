@@ -85,6 +85,7 @@ def first_start_checkpoint_types():
     return admitted_incident_checkpoint_allowed_types() | {
         "src.workflows.incident_resolution.initial_triage:InitialTriageAssessment",
         "src.workflows.incident_resolution.triage_evidence:ProcedureEvidenceDecision",
+        "src.workflows.incident_resolution.knowledge_evidence:KnowledgeEvidence",
         "pydantic_core._pydantic_core:TzInfo",  # JSON-rehydrated alert timestamps with an offset.
     }
 

@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .knowledge_evidence import KnowledgeEvidencePolicy
 from src.agents.contracts import AlertTriageResult, CorporateCriticality, CriticalitySource
 from src.workflows.incident_resolution.alert_models import AlertSource, IncidentOrigin, NormalizedAlert
 
@@ -64,10 +65,12 @@ class ReviewedCriticality(ReviewedEventPassage):
                       and self.procedure_version == procedure.version)))
 
 
+
 class TriageEvidencePolicy(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, str_min_length=1)
     server_label: str
     tool_name: str
+    knowledge: KnowledgeEvidencePolicy | None = Field(default=None, exclude_if=lambda value: value is None)
     reviewed_passages: tuple[ReviewedPassage, ...]
     reviewed_criticalities: tuple[ReviewedCriticality, ...] = ()
 

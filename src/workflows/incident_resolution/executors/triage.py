@@ -4,6 +4,7 @@ from agent_framework import (
     handler,
 )
 
+from ..knowledge_evidence import for_triage
 from src.communication.context import (
     build_safe_communication_context,
 )
@@ -18,6 +19,7 @@ from src.workflows.incident_resolution.models import (
     KnowledgeEnrichedAlertContext,
     TriagedAlertContext,
 )
+
 
 
 class AlertTriageExecutor(Executor):
@@ -45,6 +47,7 @@ class AlertTriageExecutor(Executor):
         agents: FoundryAgents,
         *,
         assess_preparation=None,
+        knowledge_policy=None,
     ) -> None:
         super().__init__(
             id="alert_triage"
@@ -52,6 +55,7 @@ class AlertTriageExecutor(Executor):
 
         self._agents = agents
         self._assess_preparation = assess_preparation
+        self._knowledge_policy = knowledge_policy
 
     @handler
     async def triage_alert(
@@ -61,9 +65,11 @@ class AlertTriageExecutor(Executor):
             TriagedAlertContext
         ],
     ) -> None:
-        prompt = self._build_prompt(
-            context
-        )
+        if self._knowledge_policy is not None:
+            knowledge, decision = for_triage(context.knowledge, getattr(context, "knowledge_evidence", None),
+                                             context.alert.alert_id, self._knowledge_policy)
+            context = context.model_copy(update={"knowledge": knowledge, "knowledge_evidence": decision})
+        prompt = self._build_prompt(context)
 
         evidence = None
         if self._assess_preparation is None:
