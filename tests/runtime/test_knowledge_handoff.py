@@ -49,6 +49,26 @@ def test_cited_passage_is_projected_from_reviewed_text(case):
     assert for_triage(projected,restored,"A",case.policy) == (projected,restored)
 
 
+@pytest.mark.parametrize(("field", "wire_value"), [
+    ("knowledge_found", 1),
+    ("confidence", True),
+])
+def test_native_citation_requires_json_types_from_knowledge_contract(case, field, wire_value):
+    payload = json.loads(case.block["text"])
+    payload[field] = wire_value
+    text = json.dumps(payload, ensure_ascii=False)
+    start = text.index(case.marker)
+    case.block.update(text=text)
+    case.block["annotations"][0].update(start_index=start, end_index=start + len(case.marker))
+
+    result = KnowledgeResult.model_validate(payload)
+    decision = attest_knowledge(result, case.response, "A", case.policy)
+    projected, _ = for_triage(result, decision, "A", case.policy)
+
+    assert decision.status == "unresolved"
+    assert not projected.documents
+
+
 @pytest.mark.parametrize("change",["duplicate","foreign_host","changed_excerpt","uncited","another_response",
                                    "different_event","not_reviewed","different_field"])
 def test_unresolved_evidence_stays_out_of_triage(case,change):

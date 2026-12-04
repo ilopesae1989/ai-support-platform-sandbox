@@ -113,6 +113,8 @@ def _bound_evidence(result, response, alert_id, policy):
            and call["status"] == "completed" and not call.get("error")
            and message["role"] == "assistant" and message["status"] == "completed" and block["type"] == "output_text")
     data = _json(block["text"])
+    # Python equality treats booleans as numbers, so check the native JSON types first.
+    KnowledgeResult.model_validate(data, strict=True)
     _check(data == result.model_dump() and result.alert_id == alert_id)
     body = call["output"]
     _check(isinstance(body, str))
