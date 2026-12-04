@@ -4,6 +4,7 @@ from agent_framework import (
     handler,
 )
 
+from ..knowledge_evidence import attest_knowledge, for_triage
 from src.agents.foundry_agents import (
     FoundryAgents,
 )
@@ -11,6 +12,7 @@ from src.workflows.incident_resolution.models import (
     ClassifiedAlertContext,
     KnowledgeEnrichedAlertContext,
 )
+
 
 
 class KnowledgeExecutor(Executor):
@@ -35,12 +37,15 @@ class KnowledgeExecutor(Executor):
     def __init__(
         self,
         agents: FoundryAgents,
+        *,
+        evidence_policy=None,
     ) -> None:
         super().__init__(
             id="knowledge"
         )
 
         self._agents = agents
+        self._evidence_policy = evidence_policy
 
     @handler
     async def retrieve_knowledge(
@@ -54,15 +59,22 @@ class KnowledgeExecutor(Executor):
             context
         )
 
-        result = await self._agents.run_knowledge(
-            prompt
-        )
+        evidence = None
+        if self._evidence_policy is None:
+            result = await self._agents.run_knowledge(prompt)
+        else:
+            result, response = await self._agents.run_knowledge_with_response(prompt)
+            if result.alert_id not in (None, context.alert.alert_id):
+                raise ValueError("Knowledge belongs to another alert.")
+            evidence = attest_knowledge(result, response, context.alert.alert_id, self._evidence_policy)
+            result, evidence = for_triage(result, evidence, context.alert.alert_id, self._evidence_policy)
 
         await ctx.send_message(
             KnowledgeEnrichedAlertContext(
                 alert=context.alert,
                 classification=context.classification,
                 knowledge=result,
+                knowledge_evidence=evidence,
             )
         )
 

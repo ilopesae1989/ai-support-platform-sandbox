@@ -6,6 +6,7 @@ from functools import partial
 import json
 import os
 
+from src.agents.catalog import AgentKey
 from src.agents.production_communication_runner import build_foundry_production_agents
 from src.agents.production_settings import build_foundry_production_settings
 from src.config.foundry_deployment import build_foundry_deployment_configuration
@@ -85,6 +86,7 @@ def first_start_checkpoint_types():
     return admitted_incident_checkpoint_allowed_types() | {
         "src.workflows.incident_resolution.initial_triage:InitialTriageAssessment",
         "src.workflows.incident_resolution.triage_evidence:ProcedureEvidenceDecision",
+        "src.workflows.incident_resolution.knowledge_evidence:KnowledgeEvidence",
         "pydantic_core._pydantic_core:TzInfo",  # JSON-rehydrated alert timestamps with an offset.
     }
 
@@ -98,6 +100,12 @@ def build_alert_worker(environment):
     scope = build_execution_affinity(environment, deployment=deployment, procedures=procedures)
     if scope is None:
         raise ValueError("Configure the first-start release manifest, hash and installation.")
+    evidence_policy = procedures.triage_evidence_policy()
+    if evidence_policy is not None and evidence_policy.knowledge is not None:
+        selected = deployment.catalog[AgentKey.KNOWLEDGE]
+        expected = evidence_policy.knowledge
+        if (selected.name, selected.version) != (expected.agent, expected.version):
+            raise ValueError("Knowledge evidence policy requires the selected Knowledge agent name and version.")
     foundry = build_foundry_production_settings(environment)
     sql = AzureSqlManagedIdentitySettings(environment["AZURE_SQL_SERVER"], environment["AZURE_SQL_DATABASE"],
                                          environment["AZURE_SQL_MANAGED_IDENTITY_CLIENT_ID"])
@@ -110,7 +118,7 @@ def build_alert_worker(environment):
                     approval_store=AzureSqlPendingApprovalStore(connection_factory=connect))
     return AlertWorker(AzureSqlFirstStartStore(connection_factory=connect, execution_affinity=scope),
                        partial(build_initial_triage_workflow, agents, scope, executions,
-                               evidence_policy=procedures.triage_evidence_policy()),
+                               evidence_policy=evidence_policy),
                        AzureSqlCheckpointStorage(connection_factory=connect, allowed_checkpoint_types=sorted(first_start_checkpoint_types())),
                        conversation)
 

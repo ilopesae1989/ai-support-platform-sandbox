@@ -456,6 +456,11 @@ class FoundryAgents:
         No ejecuta procedimientos.
         """
 
+        result, _ = await self.run_knowledge_with_response(message)
+        return result
+
+    async def run_knowledge_with_response(self, message: str):
+        """Return the validated knowledge and the SDK response from the same invocation."""
         definition = self.get_definition(
             AgentKey.KNOWLEDGE
         )
@@ -481,11 +486,7 @@ class FoundryAgents:
         )
 
         try:
-            return (
-                KnowledgeResult.model_validate(
-                    payload
-                )
-            )
+            return KnowledgeResult.model_validate(payload), response
 
         except ValidationError as exc:
             raise RuntimeError(

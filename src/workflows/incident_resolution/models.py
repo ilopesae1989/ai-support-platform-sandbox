@@ -9,6 +9,7 @@ from src.agents.contracts import (
     ProcedureExecutionResult,
 )
 
+from .knowledge_evidence import KnowledgeEvidence
 from .triage_evidence import ProcedureEvidenceDecision
 from src.workflows.incident_resolution.alert_models import (
     NormalizedAlert,
@@ -25,6 +26,7 @@ class ClassifiedAlertContext(BaseModel):
 
 
 class KnowledgeEnrichedAlertContext(BaseModel):
+    knowledge_evidence: KnowledgeEvidence | None = Field(default=None, exclude_if=lambda value: value is None)
     alert: NormalizedAlert
     classification: ClassificationResult
     knowledge: KnowledgeResult
