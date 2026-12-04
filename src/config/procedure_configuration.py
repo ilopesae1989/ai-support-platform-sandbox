@@ -49,6 +49,16 @@ def _read_snapshot(path: Path, limit: int) -> bytes:
 def _compose_snapshot(documents):
     payloads = {kind: _decode(raw) for kind, raw in documents}
     catalog = parse_procedure_catalog(payloads["catalog"])
+    if "evidence" in payloads:
+        knowledge = TriageEvidencePolicy.model_validate(payloads["evidence"]).knowledge
+        for document in knowledge.documents if knowledge is not None else ():
+            step = document.catalog_step
+            if step is None:
+                continue
+            definition = catalog.resolve_published(procedure_id=step.procedure_id, procedure_version=step.procedure_version,
+                                                   procedure_name=step.procedure_name)
+            if step.step_id not in definition.step_ids:
+                raise ValueError("Reviewed document refers to an unknown catalog step.")
     governance = parse_procedure_governance(payloads["governance"], catalog=catalog)
     capabilities = parse_procedure_capability_bindings(
         payloads["bindings"], catalog=catalog, capability_registry=build_default_capability_registry(),

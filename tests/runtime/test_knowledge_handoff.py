@@ -141,7 +141,8 @@ from tests.runtime.test_incident_first_start import case as worker_case
 
 
 @pytest.mark.asyncio
-async def test_worker_hands_reviewed_excerpt_to_triage_through_checkpointed_graph(worker_case,case):
+@pytest.mark.parametrize("linked", [False, True])
+async def test_worker_hands_reviewed_excerpt_to_triage_through_checkpointed_graph(worker_case,case,linked):
     from functools import partial
     from src.alert_worker import AlertWorker
     from src.workflows.incident_resolution.initial_triage import build_initial_triage_workflow
@@ -172,6 +173,11 @@ async def test_worker_hands_reviewed_excerpt_to_triage_through_checkpointed_grap
             prompts.append(prompt)
             return captured.triage,None
 
+    if linked:
+        definition = case.policy.model_dump(mode="json")
+        definition["documents"][0]["catalog_step"] = dict(procedure_id="PROC-42", procedure_version="2",
+                                                         procedure_name="Restart assessment", step_id="check")
+        case.policy = KnowledgeEvidencePolicy.model_validate(definition)
     options = TriageEvidencePolicy(knowledge=case.policy,server_label="triage",tool_name="retrieve",
                                    reviewed_passages=[])
     factory = partial(build_initial_triage_workflow,Agents(),worker_case.scope,worker_case.ledger,
@@ -182,6 +188,8 @@ async def test_worker_hands_reviewed_excerpt_to_triage_through_checkpointed_grap
     assert state["state"] == "recorded" and state["execution_id"] == worker_case.eid
     assert checkpoints.roundtrips >= 3 and len(prompts) == 1
     assert case.text in prompts[0] and "Unverified opinion" not in prompts[0]
+    assert ('"procedure_id":"PROC-42"' in prompts[0]) is linked
+    assert ('"document_id":"DOC-1"' in prompts[0]) is linked
 
 
 def knowledge_profile_environment(tmp_path, policy):
@@ -231,3 +239,55 @@ def test_check_config_compares_knowledge_policy_with_deployment(tmp_path, monkey
         with pytest.raises(ValueError, match="Knowledge evidence policy"):
             alert_worker.main(["--execution-id", "unused"])
         sql.assert_not_called()
+
+@pytest.mark.parametrize("variant", ["valid", "old_version", "other_name", "absent_step", "document_id", "unpublished"])
+def test_catalog_step_is_validated_when_loading_installation(tmp_path,case,variant):
+    from src.config.procedure_configuration import build_procedure_configuration
+    profile = case.policy.model_dump(mode="json")
+    env = knowledge_profile_environment(tmp_path,case.policy)
+    catalog_file = tmp_path / "catalog.json"
+    catalog = json.loads(catalog_file.read_bytes())
+    entry = next(item for item in catalog["procedures"] if item["lifecycle"] == "published")
+    step = {"procedure_id":entry["procedure_id"], "procedure_name":entry["procedure_name"],
+            "procedure_version":entry["procedure_version"], "step_id":entry["step_ids"][0]}
+    if variant in ("old_version","other_name","absent_step","document_id"):
+        key = {"old_version":"procedure_version","other_name":"procedure_name","absent_step":"step_id",
+               "document_id":"procedure_id"}[variant]
+        step[key] = "DOC-1" if variant=="document_id" else "unavailable"
+    manifest_file = tmp_path / "manifest.json"
+    manifest = json.loads(manifest_file.read_bytes())
+    if variant == "unpublished":
+        entry["lifecycle"] = "draft"
+        catalog_file.write_text(json.dumps(catalog))
+        manifest["files"]["catalog"]["sha256"] = sha256(catalog_file.read_bytes()).hexdigest()
+    profile["documents"][0]["catalog_step"] = step
+    evidence_file = tmp_path / "evidence.json"
+    evidence = json.loads(evidence_file.read_bytes())
+    evidence["knowledge"] = profile
+    evidence_file.write_text(json.dumps(evidence))
+    manifest["files"]["evidence"]["sha256"] = sha256(evidence_file.read_bytes()).hexdigest()
+    manifest_file.write_text(json.dumps(manifest))
+    env["PROCEDURE_CONFIGURATION_SHA256"] = sha256(manifest_file.read_bytes()).hexdigest()
+    if variant == "valid":
+        cfg = build_procedure_configuration(env)
+        assert cfg.triage_evidence_policy().knowledge.documents[0].catalog_step.procedure_id == entry["procedure_id"]
+    else:
+        with pytest.raises(ValueError):
+            build_procedure_configuration(env)
+
+
+@pytest.mark.parametrize("variant", ["new_policy", "other_alert", "missing", "ambiguous"])
+def test_undemonstrated_catalog_link_is_withheld(case,variant):
+    from src.workflows.incident_resolution.executors.triage import AlertTriageExecutor
+    profile = case.policy.model_dump(mode="json")
+    doc = profile["documents"][0]
+    doc["catalog_step"] = dict(procedure_id="PROC-42",procedure_name="Maintenance",procedure_version="1",step_id="1")
+    if variant == "ambiguous":
+        profile["documents"].append({**doc, "catalog_step":{**doc["catalog_step"],"procedure_id":"PROC-43"}})
+    policy = KnowledgeEvidencePolicy.model_validate(profile)
+    decision = attest_knowledge(case.result,case.response,"A",case.policy if variant == "new_policy" else policy)
+    validated,checked = for_triage(case.result,None if variant=="missing" else decision,
+                                  "B" if variant=="other_alert" else "A",policy)
+    assert not validated.documents
+    hint = AlertTriageExecutor._catalog_guidance(validated,checked,policy)
+    assert "PROC-42" not in hint and "PROC-43" not in hint

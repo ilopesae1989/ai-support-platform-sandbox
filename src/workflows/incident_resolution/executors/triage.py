@@ -1,3 +1,5 @@
+import json
+
 from agent_framework import (
     Executor,
     WorkflowContext,
@@ -65,11 +67,13 @@ class AlertTriageExecutor(Executor):
             TriagedAlertContext
         ],
     ) -> None:
+        catalog_guidance = ""
         if self._knowledge_policy is not None:
             knowledge, decision = for_triage(context.knowledge, getattr(context, "knowledge_evidence", None),
                                              context.alert.alert_id, self._knowledge_policy)
             context = context.model_copy(update={"knowledge": knowledge, "knowledge_evidence": decision})
-        prompt = self._build_prompt(context)
+            catalog_guidance = self._catalog_guidance(knowledge, decision, self._knowledge_policy)
+        prompt = self._build_prompt(context) + catalog_guidance
 
         evidence = None
         if self._assess_preparation is None:
@@ -99,6 +103,27 @@ class AlertTriageExecutor(Executor):
 
         await ctx.send_message(
             triaged_context
+        )
+
+    @staticmethod
+    def _catalog_guidance(knowledge, decision, policy):
+        if not any(doc.catalog_step for doc in policy.documents):
+            return ""
+        links = []
+        if decision.status == "cited":
+            cited = {(doc.id, doc.version, digest) for doc, digest in zip(knowledge.documents, decision.passage_hashes)}
+            for doc in policy.documents:
+                if doc.catalog_step and (doc.document_id, doc.version, doc.snippet_sha256) in cited:
+                    links.append({"document_id": doc.document_id, "document_version": doc.version,
+                                  "catalog_step": doc.catalog_step.model_dump()})
+        return (
+            "\nReferencias de catálogo para los pasajes citados de Conocimiento:\n"
+            + json.dumps(links, ensure_ascii=False, separators=(",", ":"))
+            + "\nPara esos pasajes, document_id identifica la fuente. Si propones su procedimiento, "
+              "usa el ID, nombre y versión de catalog_step. Una lista vacía indica que estos pasajes "
+              "no aportan una identidad de catálogo. Justifica por separado la aplicabilidad al evento "
+              "y la criticidad. En source_documents usa el id o el uid exacto de cada pasaje obtenido "
+              "en tu propia consulta documental."
         )
 
     @staticmethod
