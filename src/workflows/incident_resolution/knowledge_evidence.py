@@ -15,6 +15,13 @@ class _PolicyModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, str_min_length=1)
 
 
+class CatalogStepReference(_PolicyModel):
+    procedure_id: str
+    procedure_name: str
+    procedure_version: str
+    step_id: str
+
+
 class ReviewedKnowledgeDocument(_PolicyModel):
     document_id: str
     name: str
@@ -22,6 +29,7 @@ class ReviewedKnowledgeDocument(_PolicyModel):
     blob_url: str
     snippet_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
     excerpt: str
+    catalog_step: CatalogStepReference | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class KnowledgeEvidencePolicy(_PolicyModel):
