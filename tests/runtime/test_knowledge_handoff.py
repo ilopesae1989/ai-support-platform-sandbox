@@ -162,3 +162,52 @@ async def test_worker_hands_reviewed_excerpt_to_triage_through_checkpointed_grap
     assert state["state"] == "recorded" and state["execution_id"] == worker_case.eid
     assert checkpoints.roundtrips >= 3 and len(prompts) == 1
     assert case.text in prompts[0] and "Unverified opinion" not in prompts[0]
+
+
+def knowledge_profile_environment(tmp_path, policy):
+    from pathlib import Path
+    from tests.runtime.test_alert_worker import configuration
+
+    env = configuration(tmp_path)
+    manifest_path = Path(env["PROCEDURE_CONFIGURATION_MANIFEST"])
+    manifest = json.loads(manifest_path.read_bytes())
+    policy_bytes = json.dumps({
+        "server_label": "triage", "tool_name": "retrieve", "reviewed_passages": [],
+        "knowledge": policy.model_dump(mode="json"),
+    }).encode()
+    (tmp_path / "evidence.json").write_bytes(policy_bytes)
+    manifest["schema_version"] = "1.1"
+    manifest["files"]["evidence"] = {"name": "evidence.json", "sha256": sha256(policy_bytes).hexdigest()}
+    manifest_bytes = json.dumps(manifest).encode()
+    manifest_path.write_bytes(manifest_bytes)
+    env["PROCEDURE_CONFIGURATION_SHA256"] = sha256(manifest_bytes).hexdigest()
+    return env
+
+
+@pytest.mark.parametrize("difference", ["name", "version", None])
+def test_check_config_compares_knowledge_policy_with_deployment(tmp_path, monkeypatch, capsys, case, difference):
+    from src import alert_worker
+
+    target = {"name": "agent-knowledge-test", "version": "3"}
+    policy = case.policy.model_copy(update={"agent": target["name"], "version": target["version"]})
+    env = knowledge_profile_environment(tmp_path, policy)
+    deployment = json.loads(env["FOUNDRY_DEPLOYMENT_JSON"])
+    if difference == "name":
+        target["name"] = "agent-knowledge-other"
+    if difference == "version":
+        target["version"] = "1"
+    deployment["agents"]["knowledge"] = target
+    env["FOUNDRY_DEPLOYMENT_JSON"] = json.dumps(deployment)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    if difference is None:
+        assert alert_worker.main(["--check-config"]) == 0
+        assert json.loads(capsys.readouterr().out) == {"state": "configured"}
+    else:
+        with pytest.raises(ValueError, match="Knowledge evidence policy"):
+            alert_worker.main(["--check-config"])
+        sql = Mock(side_effect=AssertionError("SQL must not be initialized for an inconsistent installation"))
+        monkeypatch.setattr(alert_worker, "build_mssql_python_connection_factory", sql)
+        with pytest.raises(ValueError, match="Knowledge evidence policy"):
+            alert_worker.main(["--execution-id", "unused"])
+        sql.assert_not_called()
