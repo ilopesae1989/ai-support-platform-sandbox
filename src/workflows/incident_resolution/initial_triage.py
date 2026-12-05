@@ -1,5 +1,5 @@
 """Initial alert assessment, ending before procedure or channel dispatch."""
-from typing import Never
+from typing import Literal, Never
 from functools import partial
 
 from agent_framework import Executor, WorkflowBuilder, WorkflowContext, handler
@@ -26,6 +26,7 @@ class InitialTriageAssessment(BaseModel):
     source_severity: str | None
     triage: AlertTriageResult
     procedure_evidence: ProcedureEvidenceDecision | None = Field(default=None, exclude_if=lambda value: value is None)
+    triage_error: Literal["invalid_json"] | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def check_source_fields(self):
@@ -34,6 +35,12 @@ class InitialTriageAssessment(BaseModel):
         claims_document = (self.triage.procedure_found
                            or self.triage.criticality_source != "unknown"
                            or self.triage.corporate_criticality != "unknown")
+        if self.triage_error and (
+            self.triage.recommended_next_step != "manual_analysis" or self.triage.execution_eligible
+            or claims_document or self.triage.source_documents or self.procedure_evidence is not None
+            or self.triage.escalation.required or self.triage.confidence != 0
+        ):
+            raise ValueError("Invalid triage output requires manual analysis without a procedure.")
         negative = self.procedure_evidence is not None and self.procedure_evidence.reason != "supported"
         if self.procedure_evidence is not None:
             expected_route = "knowledge_review" if negative else "procedure_execution"
@@ -70,6 +77,7 @@ class RecordAssessment(Executor):
         assessment = InitialTriageAssessment(
             alert_id=alert.alert_id,
             procedure_evidence=getattr(message, "procedure_evidence", None),
+            triage_error=getattr(message, "triage_error", None),
             source_severity=alert.source_severity,
             triage=message.triage.model_copy(update={"source_severity": alert.source_severity}),
         )

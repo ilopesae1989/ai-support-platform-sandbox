@@ -89,20 +89,46 @@ def _index_reference(url, uid, policy):
         _check(len(fields) == len(set(fields)) and set(fields) <= {"uid", "blob_url", "snippet"})
 
 
+_MARKER = re.compile(r"【[0-9]+:[0-9]+†source】")
+
+
 def _located_annotation(text, data, annotation):
+    """Locate this occurrence, even when the same citation is rendered twice."""
     start, end = annotation["start_index"], annotation["end_index"]
     _check(annotation["type"] == "url_citation" and type(start) is int and type(end) is int
            and 0 <= start < end <= len(text))
     marker = text[start:end]
     sentinel = "__native_knowledge_citation__"
-    _check(re.fullmatch(r"【[0-9]+:[0-9]+†source】", marker) and text.count(marker) == 1
-           and sentinel not in text)
+    _check(_MARKER.fullmatch(marker) and sentinel not in text)
     edited = _json(text[:start] + sentinel + text[end:])
-    indices = [i for i, doc in enumerate(data["documents"])
-               if marker in doc["relevance_summary"] and
-               edited["documents"][i]["relevance_summary"] == doc["relevance_summary"].replace(marker, sentinel)]
-    _check(len(indices) == 1)
-    return indices[0]
+    for idx, doc in enumerate(data["documents"]):
+        if edited["documents"][idx]["relevance_summary"] != doc["relevance_summary"]:
+            return idx
+    _check(edited["knowledge_summary"] != data["knowledge_summary"])
+    return None
+
+
+def _document_urls(text, data, annotations):
+    """Require a direct citation per document. Summary citations may only repeat it."""
+    spans = {m.span() for m in _MARKER.finditer(text)}
+    by_document = {}
+    by_marker = {}
+    summary_urls = set()
+    for annotation in annotations:
+        idx = _located_annotation(text, data, annotation)
+        start, end = annotation["start_index"], annotation["end_index"]
+        _check((start, end) in spans)
+        spans.remove((start, end))
+        url = annotation["url"]
+        marker = text[start:end]
+        _check(isinstance(url, str) and by_marker.setdefault(marker, url) == url)
+        if idx is None:
+            summary_urls.add(url)
+        else:
+            _check(by_document.setdefault(idx, url) == url)
+    _check(not spans and len(by_document) == len(data["documents"]))
+    _check(summary_urls.issubset(by_document.values()))
+    return by_document
 
 
 def _bound_evidence(result, response, alert_id, policy):
@@ -153,16 +179,15 @@ def _bound_evidence(result, response, alert_id, policy):
     if not result.knowledge_found:
         _check(not annotations)
         return KnowledgeEvidence(status="abstained", retrieved_rows=count)
-    _check(len(annotations) == len(result.documents) and rows)
+    _check(rows and annotations)
     refs = {}
-    for annotation in annotations:
-        idx = _located_annotation(block["text"], data, annotation)
-        origin, snippet = by_url[annotation["url"]]
+    for idx, url in _document_urls(block["text"], data, annotations).items():
+        origin, snippet = by_url[url]
         digest = sha256(snippet.encode()).hexdigest()
         claim = result.documents[idx]
         rule, = [r for r in policy.documents if r.blob_url == origin and r.snippet_sha256 == digest
                  and r.document_id == claim.id and r.version == claim.version and r.excerpt in snippet]
-        _check(idx not in refs and digest not in refs.values())
+        _check(digest not in refs.values())
         refs[idx] = rule.snippet_sha256
     return KnowledgeEvidence(status="cited", retrieved_rows=count, alert_id=alert_id, policy_sha256=_fingerprint(policy),
                              passage_hashes=tuple(refs[i] for i in range(len(refs))))

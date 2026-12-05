@@ -16,7 +16,9 @@ from src.communication.context_state import (
 
 from src.agents.foundry_agents import (
     FoundryAgents,
+    InvalidTriageJson,
 )
+from src.agents.contracts import AlertTriageResult, EscalationInfo
 from src.workflows.incident_resolution.models import (
     KnowledgeEnrichedAlertContext,
     TriagedAlertContext,
@@ -76,11 +78,34 @@ class AlertTriageExecutor(Executor):
         prompt = self._build_prompt(context) + catalog_guidance
 
         evidence = None
+        triage_error = None
         if self._assess_preparation is None:
             result = await self._agents.run_alert_triage(prompt)
         else:
-            result, response = await self._agents.run_alert_triage_with_response(prompt)
-            result, evidence = self._assess_preparation(result, response, context.alert)
+            try:
+                result, response = await self._agents.run_alert_triage_with_response(prompt)
+            except InvalidTriageJson:
+                triage_error = "invalid_json"
+                result = AlertTriageResult(
+                    alert_classification=context.classification.alert_classification,
+                    technical_domain=context.classification.technical_domain,
+                    affected_resource=context.alert.affected_resource,
+                    affected_service=context.alert.service,
+                    source_severity=context.alert.source_severity,
+                    technical_summary="La respuesta de Triaje contiene JSON inválido. Revisar la alerta.",
+                    corporate_criticality="unknown",
+                    criticality_source="unknown",
+                    procedure_found=False,
+                    procedure_match="none",
+                    execution_eligible=False,
+                    knowledge_coverage="none",
+                    recommended_next_step="manual_analysis",
+                    escalation=EscalationInfo(required=False),
+                    possible_false_positive="unknown",
+                    confidence=0,
+                )
+            else:
+                result, evidence = self._assess_preparation(result, response, context.alert)
 
         triaged_context = TriagedAlertContext(
             alert=context.alert,
@@ -88,6 +113,7 @@ class AlertTriageExecutor(Executor):
             knowledge=context.knowledge,
             triage=result,
             procedure_evidence=evidence,
+            triage_error=triage_error,
         )
 
         safe_communication_context = (
