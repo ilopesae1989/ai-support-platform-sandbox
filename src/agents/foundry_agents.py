@@ -53,6 +53,10 @@ from .contracts import (
 logger = logging.getLogger(__name__)
 
 
+class InvalidTriageJson(RuntimeError):
+    """A completed response from the selected triage agent contained malformed JSON."""
+
+
 @dataclass(
     frozen=True
 )
@@ -531,9 +535,19 @@ class FoundryAgents:
             response
         )
 
-        payload = self._parse_json(
-            text
-        )
+        try:
+            payload = self._parse_json(text)
+        except RuntimeError as exc:
+            if not isinstance(exc.__cause__, json.JSONDecodeError):
+                raise
+            raw = getattr(response, "raw_representation", None)
+            native = getattr(raw, "raw_representation", None)
+            ref = {"type": "agent_reference", "name": definition.name, "version": definition.version}
+            if (getattr(native, "status", None) == "completed"
+                    and not native.error and native.id and native.id == response.response_id
+                    and getattr(native, "agent_reference", None) == ref):
+                raise InvalidTriageJson("Invalid JSON in completed triage response.") from exc
+            raise
 
         try:
             return AlertTriageResult.model_validate(payload), response

@@ -39,6 +39,7 @@ class TriagedAlertContext(BaseModel):
     knowledge: KnowledgeResult
     triage: AlertTriageResult
     procedure_evidence: ProcedureEvidenceDecision | None = Field(default=None, exclude_if=lambda value: value is None)
+    triage_error: Literal["invalid_json"] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ExecutionIdentity(BaseModel):

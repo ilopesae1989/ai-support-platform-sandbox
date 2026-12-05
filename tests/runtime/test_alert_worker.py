@@ -54,6 +54,57 @@ def worker(case, match, step, *, classification_id=None, knowledge_id="same", tr
                             Checkpoints(),"chat-from-installation"), calls)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["completed", "other_agent", "incomplete", "transport"])
+async def test_malformed_triage_is_recorded_only_for_a_completed_agent_response(case, variant):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from src.agents.catalog import AgentKey
+    from src.agents.foundry_agents import FoundryAgents
+
+    agents = FoundryAgents("https://example.invalid", credential=Mock(),
+                           deployment_fingerprint=case.scope.foundry_sha256)
+    ctx = create_context(procedure_match="none", execution_eligible=False,
+                         recommended_next_step="manual_analysis", procedure_found=False)
+    agents.run_classification = AsyncMock(return_value=ctx.classification.model_copy(
+        update={"alert_id": case.alert.alert_id}))
+    agents.run_knowledge = AsyncMock(return_value=ctx.knowledge.model_copy(
+        update={"alert_id": case.alert.alert_id}))
+    definition = agents.get_definition(AgentKey.ALERT_TRIAGE)
+    ref = dict(type="agent_reference", name=definition.name, version=definition.version)
+    if variant == "other_agent":
+        ref["name"] = "other"
+    raw = SimpleNamespace(id="r", error=None, agent_reference=ref,
+                          status="incomplete" if variant == "incomplete" else "completed")
+    run = AsyncMock(return_value=SimpleNamespace(
+        response_id="r", raw_representation=SimpleNamespace(raw_representation=raw),
+        text='{"ai_opinion":"private\ntext"}'))
+    if variant == "transport":
+        run.side_effect = json.JSONDecodeError("transport", "", 0)
+    agents._create_agent = lambda _: SimpleNamespace(run=run)
+    w = app.AlertWorker(case.worker, partial(build_initial_triage_workflow, agents, case.scope, case.ledger),
+                        Checkpoints(), "chat-from-installation")
+    if variant == "completed":
+        state = await w.consume(case.eid)
+        assert state["state"] == "recorded" and await w.consume(case.eid) == state
+        [(stored,)] = execute(case, "SELECT outcome_json FROM incident_workflow_starts")
+        outcome = validate_outcome(json.loads(stored), case.alert.alert_id)
+        request = outcome["request"]
+        assert request["triage_error"] == "invalid_json" and "private" not in stored
+        triage = request["triage"]
+        assert triage["recommended_next_step"] == "manual_analysis" and not triage["execution_eligible"]
+        assert triage["source_severity"] == case.alert.source_severity
+        assert triage["corporate_criticality"] == "unknown" and triage["procedure"] is None
+        triage["confidence"] = 0.9
+        with pytest.raises(ValueError):
+            validate_outcome(outcome, case.alert.alert_id)
+    else:
+        with pytest.raises(Exception):
+            await w.consume(case.eid)
+        assert (await w.consume(case.eid))["state"] == "unconfirmed"
+    run.assert_awaited_once()
+
+
 @pytest.mark.parametrize("match,step", [("none","manual_analysis"),("partial","knowledge_review"),("exact","procedure_execution")])
 @pytest.mark.asyncio
 async def test_worker_from_inbox_to_durable_outcome(case, match, step):

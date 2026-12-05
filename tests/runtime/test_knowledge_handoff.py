@@ -49,6 +49,44 @@ def test_cited_passage_is_projected_from_reviewed_text(case):
     assert for_triage(projected,restored,"A",case.policy) == (projected,restored)
 
 
+@pytest.mark.parametrize("variant", [
+    "same_field", "also_summary", "other_marker", "other_url", "overlap",
+    "summary_only", "missing_annotation", "other_field",
+])
+def test_repeated_reference_requires_distinct_locations_and_one_reviewed_passage(case, variant):
+    data = case.result.model_dump()
+    second = "【2:0†source】" if variant == "other_marker" else case.marker
+    if variant == "same_field":
+        data["documents"][0]["relevance_summary"] += " " + second
+    elif variant == "summary_only":
+        data["documents"][0]["relevance_summary"] = "No citation"
+        data["knowledge_summary"] = case.marker + " " + second
+    elif variant == "other_field":
+        data["documents"][0]["name"] += second
+    else:
+        data["knowledge_summary"] = second
+    text = json.dumps(data, ensure_ascii=False)
+    annotations = []
+    for start in (text.index(case.marker), text.rindex(second)):
+        annotations.append(dict(type="url_citation", url=case.url, start_index=start,
+                                end_index=start + len(case.marker)))
+    if variant == "other_url":
+        annotations[1]["url"] += "&allowUnsafeKeys=true"
+    if variant == "overlap":
+        annotations[1] = annotations[0]
+    if variant == "missing_annotation":
+        annotations.pop()
+    case.block.update(text=text, annotations=annotations[::-1])
+    result = KnowledgeResult.model_validate(data)
+    decision = attest_knowledge(result, case.response, "A", case.policy)
+    projected, decision = for_triage(result, decision, "A", case.policy)
+    if variant in ("same_field", "also_summary", "other_marker"):
+        assert decision.status == "cited" and decision.passage_hashes == (case.digest,)
+        assert len(projected.documents) == 1 and projected.documents[0].relevance_summary == case.text
+    else:
+        assert decision.status == "unresolved" and not projected.documents
+
+
 @pytest.mark.parametrize(("field", "wire_value"), [
     ("knowledge_found", 1),
     ("confidence", True),
