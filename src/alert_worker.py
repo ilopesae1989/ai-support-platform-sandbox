@@ -16,6 +16,7 @@ from src.persistence.azure_sql.checkpoint_storage import AzureSqlCheckpointStora
 from src.persistence.azure_sql.connection_provider import AzureSqlManagedIdentitySettings, build_mssql_python_connection_factory
 from src.persistence.azure_sql.execution_store import AzureSqlExecutionStore
 from src.persistence.azure_sql.first_start_store import AzureSqlFirstStartStore, InvalidInboxEvent
+from src.persistence.azure_sql.passage_review_store import AzureSqlPassageReviewStore
 from src.persistence.azure_sql.pending_approval_store import AzureSqlPendingApprovalStore
 from src.runtime.execution_affinity import require_identifier
 from src.runtime.incident_continuation_codec import ContinuationPayloadCodec
@@ -31,6 +32,7 @@ class AlertWorker:
     workflow_factory: partial
     checkpoints: AzureSqlCheckpointStorage
     conversation_id: str
+    passage_reviews: AzureSqlPassageReviewStore | None = None
 
     async def consume(self, execution_id=None):
         if execution_id is not None:
@@ -115,6 +117,13 @@ def build_alert_worker(environment):
         raise ValueError("First-start requires explicit SQL and Foundry managed identities.")
     agents = build_foundry_production_agents(foundry, catalog=deployment.catalog, deployment_fingerprint=deployment.fingerprint)
     connect = build_mssql_python_connection_factory(sql)
+    # Review is an explicit operation after triage. Consuming an alert never reserves a selection.
+    reviews = None
+    if evidence_policy is not None and evidence_policy.knowledge is not None:
+        reviews = AzureSqlPassageReviewStore(
+            connection_factory=connect, execution_affinity=scope,
+            deployment=deployment, procedures=procedures,
+        )
     executions = AzureSqlExecutionStore(connection_factory=connect, execution_affinity=scope,
                     payload_codec=ContinuationPayloadCodec(invocation_type=AuthorizedApprovalInvocation),
                     approval_store=AzureSqlPendingApprovalStore(connection_factory=connect))
@@ -122,7 +131,7 @@ def build_alert_worker(environment):
                        partial(build_initial_triage_workflow, agents, scope, executions,
                                evidence_policy=evidence_policy),
                        AzureSqlCheckpointStorage(connection_factory=connect, allowed_checkpoint_types=sorted(first_start_checkpoint_types())),
-                       conversation)
+                       conversation, passage_reviews=reviews)
 
 
 def main(argv=None):
