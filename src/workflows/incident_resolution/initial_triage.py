@@ -10,6 +10,8 @@ from src.workflows.incident_resolution.executors.classification import Classific
 from src.workflows.incident_resolution.executors.knowledge import KnowledgeExecutor
 from src.workflows.incident_resolution.executors.triage import AlertTriageExecutor
 from .triage_evidence import ProcedureEvidenceDecision, verify_preparation
+from .knowledge_evidence import UncitedCatalogMatch
+from .passage_review import PassageReview
 from src.workflows.incident_resolution.models import (
     ClassifiedAlertContext, KnowledgeEnrichedAlertContext, TriagedAlertContext,
 )
@@ -27,11 +29,23 @@ class InitialTriageAssessment(BaseModel):
     triage: AlertTriageResult
     procedure_evidence: ProcedureEvidenceDecision | None = Field(default=None, exclude_if=lambda value: value is None)
     triage_error: Literal["invalid_json"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    uncited_catalog_match: UncitedCatalogMatch | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    def prepare_passage_review(self, *, admitted, affinity, policy, response, expected_response_id, request_id):
+        """Build a separate reviewer request from the admission and the original Triage response."""
+        return PassageReview.prepare(
+            self, admitted=admitted, affinity=affinity, policy=policy, response=response,
+            expected_response_id=expected_response_id, request_id=request_id,
+        )
 
     @model_validator(mode="after")
     def check_source_fields(self):
         if self.triage.source_severity != self.source_severity:
             raise ValueError("Stored source severities disagree.")
+        match = self.uncited_catalog_match
+        if match is not None and (match.alert_id != self.alert_id or self.triage.execution_eligible
+                                  or self.triage.recommended_next_step != "knowledge_review"):
+            raise ValueError("An uncited catalog match is only available for review of the same alert.")
         claims_document = (self.triage.procedure_found
                            or self.triage.criticality_source != "unknown"
                            or self.triage.corporate_criticality != "unknown")
@@ -43,6 +57,16 @@ class InitialTriageAssessment(BaseModel):
             raise ValueError("Invalid triage output requires manual analysis without a procedure.")
         negative = self.procedure_evidence is not None and self.procedure_evidence.reason != "supported"
         if self.procedure_evidence is not None:
+            link = getattr(self.procedure_evidence, "catalog_step", None)
+            reason = self.procedure_evidence.reason
+            if link is not None:
+                if (link.alert_id != self.alert_id or link.reference not in self.triage.source_documents
+                        or reason not in ("supported", "unsupported_event_or_step", "catalog_identity_mismatch")):
+                    raise ValueError("Catalog link requires a resolved citation for this alert.")
+                if link.agrees_with(self.triage.procedure) != (reason != "catalog_identity_mismatch"):
+                    raise ValueError("Catalog link disagrees with the procedure evidence decision.")
+            elif reason == "catalog_identity_mismatch":
+                raise ValueError("Catalog mismatch requires the cited catalog step.")
             expected_route = "knowledge_review" if negative else "procedure_execution"
             expected_eligibility = not negative
             if self.triage.recommended_next_step != expected_route or self.triage.execution_eligible != expected_eligibility:
@@ -78,6 +102,7 @@ class RecordAssessment(Executor):
             alert_id=alert.alert_id,
             procedure_evidence=getattr(message, "procedure_evidence", None),
             triage_error=getattr(message, "triage_error", None),
+            uncited_catalog_match=getattr(message, "uncited_catalog_match", None),
             source_severity=alert.source_severity,
             triage=message.triage.model_copy(update={"source_severity": alert.source_severity}),
         )

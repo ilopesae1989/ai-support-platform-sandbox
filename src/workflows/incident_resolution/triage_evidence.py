@@ -1,5 +1,5 @@
 """Verify procedure preparation and corporate criticality against invocation-local evidence."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 from typing import Annotated, Literal
@@ -7,7 +7,8 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .knowledge_evidence import KnowledgeEvidencePolicy
+from .knowledge_evidence import CatalogStepReference, KnowledgeEvidencePolicy
+from src.runtime.execution_affinity import canonical_digest
 from src.agents.contracts import AlertTriageResult, CorporateCriticality, CriticalitySource
 from src.workflows.incident_resolution.alert_models import AlertSource, IncidentOrigin, NormalizedAlert
 
@@ -75,11 +76,29 @@ class TriageEvidencePolicy(BaseModel):
     reviewed_criticalities: tuple[ReviewedCriticality, ...] = ()
 
 
+class CitedCatalogStep(CatalogStepReference):
+    """Catalog target of a cited passage, distinct from the model's proposal."""
+    alert_id: str
+    response_id: str
+    reference: str
+    policy_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    snippet_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    document_id: str
+    document_version: str | None
+
+    def agrees_with(self, procedure) -> bool:
+        return procedure is not None and (
+            procedure.id, procedure.version, procedure.name
+        ) == (self.procedure_id, self.procedure_version, self.procedure_name)
+
+
 class ProcedureEvidenceDecision(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     proposed_route: Literal["procedure_execution"] = "procedure_execution"
     reason: Literal["supported", "missing_policy", "unavailable_evidence",
-                    "unresolved_citation", "unsupported_event_or_step"]
+                    "unresolved_citation", "unsupported_event_or_step",
+                    "catalog_conflict", "catalog_identity_mismatch"]
+    catalog_step: CitedCatalogStep | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 @dataclass(frozen=True)
@@ -88,6 +107,7 @@ class RetrievedPassage:
     uid: str
     url: str
     digest: str
+    text: str = field(repr=False)
 
 
 def _unique_keys(items):
@@ -105,12 +125,21 @@ def _encoded_url(value):
 def _retrieved(response, policy):
     # The pinned SDK nests the original Responses object inside ChatResponse.
     native = getattr(getattr(response, "raw_representation", None), "raw_representation", None)
-    if (getattr(native, "status", None) != "completed" or not getattr(native, "id", None)
+    if (getattr(native, "status", None) != "completed" or getattr(native, "error", None)
+            or not getattr(native, "id", None)
             or native.id != getattr(response, "response_id", None)):
         return None
     output = getattr(native, "output", None)
     if not isinstance(output, (list, tuple)):
         return None
+    # Foundry agent endpoints bind each item to the response and agent version.
+    # Older envelopes only carry the ID on the response itself.
+    agent = getattr(native, "agent_reference", None)
+    fallback_id = native.id if agent is None else None
+    for item in output:
+        if (getattr(item, "response_id", fallback_id) != native.id
+                or getattr(item, "agent_reference", None) != agent):
+            return None
     calls = [item for item in output if getattr(item, "type", None) == "mcp_call"]
     if len(calls) != 1:
         return None
@@ -120,7 +149,10 @@ def _retrieved(response, policy):
             or not isinstance(getattr(call, "output", None), str)):
         return None
     try:
-        docs = json.loads(call.output, object_pairs_hook=_unique_keys)["documents"]
+        payload = json.loads(call.output, object_pairs_hook=_unique_keys)
+        if not isinstance(payload, dict) or payload.get("isError") or payload.get("error"):
+            return None
+        docs = payload["documents"]
         if not isinstance(docs, list):
             return None
         passages = []
@@ -133,7 +165,7 @@ def _retrieved(response, policy):
             url = _encoded_url(url)
             if url != _encoded_url(blob):
                 return None
-            passages.append(RetrievedPassage(item_id, uid, url, sha256(text.encode()).hexdigest()))
+            passages.append(RetrievedPassage(item_id, uid, url, sha256(text.encode()).hexdigest(), text))
         return passages
     except (ValueError, KeyError, TypeError, RecursionError):
         return None
@@ -156,6 +188,49 @@ def _verify_criticality(triage, alert, policy, passages, cited_keys):
     return triage.model_copy(update={"corporate_criticality": "unknown", "criticality_source": "unknown"})
 
 
+def _assess_cited_step(procedure, resolved, response_id, policy, alert):
+    """Require an event rule on the same cited passage as a catalog link."""
+    applicable = {
+        rule.passage_key for rule in policy.reviewed_passages
+        if rule.matches_event(alert) and rule.procedure_id == procedure.id
+        and rule.procedure_version == procedure.version
+    }
+    cited = {(p.url, p.digest): ref for ref, p in resolved.items()}
+    documents = policy.knowledge.documents if policy.knowledge else ()
+    mapped = {}
+    for doc in documents:
+        key = (_encoded_url(doc.blob_url), doc.snippet_sha256)
+        if key in cited and doc.catalog_step:
+            if key in mapped:
+                return ProcedureEvidenceDecision(reason="catalog_conflict")
+            mapped[key] = doc
+
+    if not mapped:
+        reason = "supported" if applicable.intersection(cited) else "unsupported_event_or_step"
+        return ProcedureEvidenceDecision(reason=reason)
+
+    if len({doc.catalog_step for doc in mapped.values()}) > 1:
+        return ProcedureEvidenceDecision(reason="catalog_conflict")
+
+    # Several cited passages may document the same step. Retain the one
+    # bearing the event rule when there is one.
+    key = next((k for k in mapped if k in applicable), next(iter(mapped)))
+    document = mapped[key]
+    link = CitedCatalogStep(
+        **document.catalog_step.model_dump(), alert_id=alert.alert_id, response_id=response_id,
+        reference=cited[key], policy_sha256=canonical_digest(policy.model_dump(mode="json")),
+        snippet_sha256=document.snippet_sha256, document_id=document.document_id,
+        document_version=document.version,
+    )
+    if not link.agrees_with(procedure):
+        reason = "catalog_identity_mismatch"
+    elif key not in applicable:
+        reason = "unsupported_event_or_step"
+    else:
+        reason = "supported"
+    return ProcedureEvidenceDecision(reason=reason, catalog_step=link)
+
+
 def verify_preparation(triage: AlertTriageResult, response, alert: NormalizedAlert,
                        policy: TriageEvidencePolicy | None):
     """Check each corporate criticality claim, then assess a proposed procedure if present."""
@@ -176,20 +251,30 @@ def verify_preparation(triage: AlertTriageResult, response, alert: NormalizedAle
         return triage, None
 
     if policy is None:
-        reason = "missing_policy"
+        decision = ProcedureEvidenceDecision(reason="missing_policy")
     elif passages is None:
-        reason = "unavailable_evidence"
+        decision = ProcedureEvidenceDecision(reason="unavailable_evidence")
     elif not resolved or not all(ref in resolved for ref in triage.source_documents):
-        reason = "unresolved_citation"
-    elif any(rule.matches_event(alert) and rule.procedure_id == triage.procedure.id
-             and rule.procedure_version == triage.procedure.version and rule.passage_key in cited_keys
-             for rule in policy.reviewed_passages):
-        return triage, ProcedureEvidenceDecision(reason="supported")
+        decision = ProcedureEvidenceDecision(reason="unresolved_citation")
     else:
-        reason = "unsupported_event_or_step"
+        decision = _assess_cited_step(triage.procedure, resolved, response.response_id, policy, alert)
+    if decision.reason == "supported":
+        return triage, decision
+
+    gaps = {
+        "catalog_conflict": "Los pasajes citados tienen vínculos de catálogo ambiguos.",
+        "catalog_identity_mismatch": "La propuesta difiere de la identidad del procedimiento del catálogo.",
+        "unsupported_event_or_step": "Falta una regla aprobada que vincule este evento al paso citado.",
+        "unresolved_citation": "Falta una cita unívoca del pasaje en la respuesta de Triaje.",
+        "missing_policy": "Falta la política de evidencias de la instalación.",
+        "unavailable_evidence": "Falta evidencia verificable de la consulta de Triaje.",
+    }
 
     updated = triage.model_dump()
+    if (triage.criticality_source == "procedure"
+            and decision.reason in ("catalog_conflict", "catalog_identity_mismatch")):
+        updated.update(corporate_criticality="unknown", criticality_source="unknown")
     updated.update(recommended_next_step="knowledge_review", execution_eligible=False,
                    knowledge_coverage="partial", procedure_match="partial", source_documents=list(resolved),
-                   missing_context=[*triage.missing_context, "Falta una cita verificable que respalde la actuación para este evento."])
-    return AlertTriageResult.model_validate(updated), ProcedureEvidenceDecision(reason=reason)
+                   missing_context=[*triage.missing_context, gaps[decision.reason]])
+    return AlertTriageResult.model_validate(updated), decision

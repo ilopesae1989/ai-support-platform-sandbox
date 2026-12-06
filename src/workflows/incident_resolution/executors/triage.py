@@ -107,6 +107,10 @@ class AlertTriageExecutor(Executor):
             else:
                 result, evidence = self._assess_preparation(result, response, context.alert)
 
+        review_match = None
+        if (self._knowledge_policy is not None and result.recommended_next_step == "knowledge_review"
+                and not result.execution_eligible):
+            review_match = getattr(context.knowledge_evidence, "uncited_catalog_match", None)
         triaged_context = TriagedAlertContext(
             alert=context.alert,
             classification=context.classification,
@@ -114,6 +118,7 @@ class AlertTriageExecutor(Executor):
             triage=result,
             procedure_evidence=evidence,
             triage_error=triage_error,
+            uncited_catalog_match=review_match,
         )
 
         safe_communication_context = (
@@ -148,8 +153,13 @@ class AlertTriageExecutor(Executor):
             + "\nPara esos pasajes, document_id identifica la fuente. Si propones su procedimiento, "
               "usa el ID, nombre y versión de catalog_step. Una lista vacía indica que estos pasajes "
               "no aportan una identidad de catálogo. Justifica por separado la aplicabilidad al evento "
-              "y la criticidad. En source_documents usa el id o el uid exacto de cada pasaje obtenido "
-              "en tu propia consulta documental."
+              "y la criticidad. Para cada pasaje utilizado de tu propia consulta, copia en "
+              "source_documents el valor literal de documents[i].id. Si no puedes citarlo o "
+              "solo conoces el ID del documento, registra la carencia en missing_context. "
+              "Con source_documents vacío o sin identidad acreditada del procedimiento, "
+              "devuelve execution_eligible=false, procedure_found=false, procedure=null, "
+              "procedure_match=none y knowledge_coverage=none. En ese caso recomienda "
+              "manual_analysis, salvo escalado documentado."
         )
 
     @staticmethod
