@@ -175,12 +175,69 @@ def test_checkpoint_codec_restores_attribution_and_rejects_unlisted_types(case):
         restricted.decode(data)
 
 
+def remove_citation(case, claim):
+    data = claim.model_dump()
+    data["documents"][0]["relevance_summary"] = "Unverified opinion."
+    case.block.update(text=json.dumps(data), annotations=[])
+    return KnowledgeResult.model_validate(data)
+
+
+@pytest.mark.parametrize("variant", [
+    "unique","rows","edition","unversioned","origin","hash","excerpt","index",
+    "ambiguous_step","marker","another_response","another_alert","new_policy",
+])
+def test_uncited_catalog_match_requires_unique_native_evidence_and_same_policy(case, variant):
+    definition = case.policy.model_dump()
+    rule = definition["documents"][0]
+    rule["catalog_step"] = dict(procedure_id="PROC-42", procedure_version="2",
+                                procedure_name="Restart assessment", step_id="check")
+    claim = remove_citation(case, case.result)
+    if variant == "rows":
+        case.call["output"] = json.dumps({"documents":[case.row,case.row]})
+    elif variant == "edition":
+        rule["version"] = "2"
+    elif variant == "unversioned":
+        rule["version"] = None
+        claim.documents[0].version = None
+        case.block["text"] = claim.model_dump_json()
+    elif variant == "origin":
+        rule["blob_url"] += "/other"
+    elif variant == "hash":
+        rule["snippet_sha256"] = "f"*64
+    elif variant == "excerpt":
+        rule["excerpt"] = "Other instructions"
+    elif variant == "index":
+        definition["index"] = "another-index"
+    elif variant == "ambiguous_step":
+        definition["documents"] = [rule, {**rule, "catalog_step":{**rule["catalog_step"], "step_id":"other"}}]
+    elif variant == "marker":
+        claim = case.result
+        case.block["text"] = json.dumps(claim.model_dump())
+    elif variant == "another_response":
+        case.call["response_id"] = "other-response"
+    policy = KnowledgeEvidencePolicy.model_validate(definition)
+    decision = attest_knowledge(claim, case.response, "A", policy)
+    projected, decision = for_triage(claim, decision, "A", policy)
+    if variant == "new_policy":
+        policy = policy.model_copy(update={"index":"other"})
+    alert_id = "B" if variant == "another_alert" else "A"
+    projected, decision = for_triage(projected, decision, alert_id, policy)
+    assert decision.status == "unresolved" and not decision.passage_hashes
+    assert not projected.knowledge_found and not projected.documents
+    if variant == "unique":
+        match = decision.uncited_catalog_match
+        assert match.document_id == "DOC-1" and match.procedure_id == "PROC-42"
+        assert match.response_id == "r" and match.snippet_sha256 == case.digest
+    else:
+        assert decision.uncited_catalog_match is None
+
+
 from tests.runtime.test_incident_first_start import case as worker_case
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("linked", [False, True])
-async def test_worker_hands_reviewed_excerpt_to_triage_through_checkpointed_graph(worker_case,case,linked):
+@pytest.mark.parametrize(("linked","uncited"), [(False,False), (True,False), (True,True)])
+async def test_worker_hands_reviewed_excerpt_to_triage_through_checkpointed_graph(worker_case,case,linked,uncited):
     from functools import partial
     from src.alert_worker import AlertWorker
     from src.workflows.incident_resolution.initial_triage import build_initial_triage_workflow
@@ -196,6 +253,10 @@ async def test_worker_hands_reviewed_excerpt_to_triage_through_checkpointed_grap
     start = text.index(case.marker)
     case.block["text"] = text
     case.block["annotations"][0].update(start_index=start,end_index=start+len(case.marker))
+    if uncited:
+        knowledge = remove_citation(case,knowledge)
+        captured = create_context(procedure_match="exact",execution_eligible=True,
+                                  recommended_next_step="procedure_execution",procedure_found=True)
     prompts = []
 
     class Agents:
@@ -225,9 +286,28 @@ async def test_worker_hands_reviewed_excerpt_to_triage_through_checkpointed_grap
     state = await worker.consume()
     assert state["state"] == "recorded" and state["execution_id"] == worker_case.eid
     assert checkpoints.roundtrips >= 3 and len(prompts) == 1
+    if uncited:
+        from src.runtime.incident_first_start import validate_outcome
+        from tests.runtime.test_incident_first_start import execute
+        assert "PROC-42" not in prompts[0] and case.text not in prompts[0]
+        assert (await worker.consume(execution_id=worker_case.eid))["state"] == "recorded"
+        assert len(prompts) == 1
+        saved, = execute(worker_case,"SELECT outcome_json FROM incident_workflow_starts")
+        result = validate_outcome(json.loads(saved[0]),aid)
+        request = result["request"]
+        assert request["uncited_catalog_match"]["procedure_id"] == "PROC-42"
+        assert not request["triage"]["execution_eligible"] and not request["triage"]["source_documents"]
+        request["uncited_catalog_match"]["alert_id"] = "other"
+        with pytest.raises(ValueError):
+            validate_outcome(result,aid)
+        return
     assert case.text in prompts[0] and "Unverified opinion" not in prompts[0]
     assert ('"procedure_id":"PROC-42"' in prompts[0]) is linked
     assert ('"document_id":"DOC-1"' in prompts[0]) is linked
+    if linked:
+        assert "documents[i].id" in prompts[0]
+        assert "id o el uid" not in prompts[0]
+        assert "Con source_documents vacío" in prompts[0]
 
 
 def knowledge_profile_environment(tmp_path, policy):

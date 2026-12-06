@@ -43,6 +43,19 @@ class KnowledgeEvidencePolicy(_PolicyModel):
     documents: tuple[ReviewedKnowledgeDocument, ...] = Field(min_length=1)
 
 
+class UncitedCatalogMatch(_PolicyModel):
+    """A unique retrieved passage for human review, outside agent citations."""
+    alert_id: str
+    response_id: Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,160}$")]
+    policy_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    snippet_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    document_id: str
+    document_version: str
+    procedure_id: str
+    procedure_version: str
+    step_id: str
+
+
 class KnowledgeEvidence(_PolicyModel):
     status: Literal["cited", "abstained", "unresolved", "missing_checkpoint_evidence"]
     # A missing count means the tool supplied no parseable list of passages.
@@ -50,6 +63,7 @@ class KnowledgeEvidence(_PolicyModel):
     passage_hashes: tuple[str, ...] = ()
     alert_id: str | None = None
     policy_sha256: str | None = None
+    uncited_catalog_match: UncitedCatalogMatch | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 def _fingerprint(policy):
@@ -131,6 +145,17 @@ def _document_urls(text, data, annotations):
     return by_document
 
 
+def _review_match(rule, alert_id, response_id, policy):
+    step = rule.catalog_step
+    if step is None or rule.version is None:
+        return None
+    return UncitedCatalogMatch(
+        alert_id=alert_id, response_id=response_id, policy_sha256=_fingerprint(policy),
+        snippet_sha256=rule.snippet_sha256, document_id=rule.document_id, document_version=rule.version,
+        procedure_id=step.procedure_id, procedure_version=step.procedure_version, step_id=step.step_id,
+    )
+
+
 def _bound_evidence(result, response, alert_id, policy):
     native = response.raw_representation.raw_representation
     raw = native.model_dump(mode="json", exclude_unset=True)
@@ -179,6 +204,20 @@ def _bound_evidence(result, response, alert_id, policy):
     if not result.knowledge_found:
         _check(not annotations)
         return KnowledgeEvidence(status="abstained", retrieved_rows=count)
+    if not annotations and count == 1 and len(result.documents) == 1:
+        # All native response, index and item checks above still apply. A missing
+        # annotation can preserve a catalog lookup, never a citation or model text.
+        rendered = json.dumps(data, ensure_ascii=False)
+        _check("【" not in rendered and "】" not in rendered)
+        origin, snippet = next(iter(by_url.values()))
+        digest = sha256(snippet.encode()).hexdigest()
+        rule, = [r for r in policy.documents if r.snippet_sha256 == digest]
+        claim = result.documents[0]
+        _check(rule.blob_url == origin and rule.excerpt in snippet
+               and (rule.document_id, rule.version) == (claim.id, claim.version))
+        match = _review_match(rule, alert_id, raw["id"], policy)
+        if match is not None:
+            return KnowledgeEvidence(status="unresolved", retrieved_rows=1, uncited_catalog_match=match)
     _check(rows and annotations)
     refs = {}
     for idx, url in _document_urls(block["text"], data, annotations).items():
@@ -204,6 +243,15 @@ def for_triage(result, decision, alert_id, policy):
     """Project only locally reviewed text, including when restoring a checkpoint."""
     if decision is None:
         decision = KnowledgeEvidence(status="missing_checkpoint_evidence")
+    match = getattr(decision, "uncited_catalog_match", None)
+    if match is not None:
+        rules = [r for r in policy.documents if r.snippet_sha256 == match.snippet_sha256]
+        claims = [(d.id, d.version) for d in result.documents]
+        if (decision.status != "unresolved" or decision.passage_hashes or decision.retrieved_rows != 1
+                or (result.knowledge_found and claims != [(match.document_id, match.document_version)])
+                or match.alert_id != alert_id or len(rules) != 1
+                or match != _review_match(rules[0], alert_id, match.response_id, policy)):
+            decision = KnowledgeEvidence(status="unresolved")
     if (result.alert_id == alert_id == decision.alert_id and decision.status == "cited"
             and decision.policy_sha256 == _fingerprint(policy) and result.knowledge_found):
         docs = []
