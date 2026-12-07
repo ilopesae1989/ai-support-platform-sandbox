@@ -17,6 +17,7 @@ from src.persistence.azure_sql.connection_provider import AzureSqlManagedIdentit
 from src.persistence.azure_sql.execution_store import AzureSqlExecutionStore
 from src.persistence.azure_sql.first_start_store import AzureSqlFirstStartStore, InvalidInboxEvent
 from src.persistence.azure_sql.passage_review_store import AzureSqlPassageReviewStore
+from src.persistence.azure_sql.knowledge_recovery_store import AzureSqlKnowledgeRecoveryStore
 from src.persistence.azure_sql.pending_approval_store import AzureSqlPendingApprovalStore
 from src.runtime.execution_affinity import require_identifier
 from src.runtime.incident_continuation_codec import ContinuationPayloadCodec
@@ -33,6 +34,7 @@ class AlertWorker:
     checkpoints: AzureSqlCheckpointStorage
     conversation_id: str
     passage_reviews: AzureSqlPassageReviewStore | None = None
+    knowledge_recoveries: AzureSqlKnowledgeRecoveryStore | None = None
 
     async def consume(self, execution_id=None):
         if execution_id is not None:
@@ -131,7 +133,10 @@ def build_alert_worker(environment):
                        partial(build_initial_triage_workflow, agents, scope, executions,
                                evidence_policy=evidence_policy),
                        AzureSqlCheckpointStorage(connection_factory=connect, allowed_checkpoint_types=sorted(first_start_checkpoint_types())),
-                       conversation, passage_reviews=reviews)
+                       conversation, passage_reviews=reviews,
+                       knowledge_recoveries=AzureSqlKnowledgeRecoveryStore(
+                           connection_factory=connect, execution_affinity=scope, deployment=deployment,
+                           allowed_checkpoint_types=first_start_checkpoint_types()) if reviews is not None else None)
 
 
 def main(argv=None):
