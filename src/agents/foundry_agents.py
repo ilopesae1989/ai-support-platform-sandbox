@@ -531,12 +531,16 @@ class FoundryAgents:
             message
         )
 
-        text = self._extract_json_text(
+        return self.parse_triage_response(definition, response)
+
+    @staticmethod
+    def parse_triage_response(definition, response):
+        text = FoundryAgents._extract_json_text(
             response
         )
 
         try:
-            payload = self._parse_json(text)
+            payload = FoundryAgents._parse_json(text)
         except RuntimeError as exc:
             if not isinstance(exc.__cause__, json.JSONDecodeError):
                 raise

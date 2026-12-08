@@ -10,7 +10,7 @@ import os
 from azure.identity.aio import ManagedIdentityCredential
 
 from src.agents.catalog import AgentKey
-from src.agents.knowledge_recovery import ReservedKnowledgeAgent
+from src.agents.knowledge_recovery import RecoveryGraphAgents
 from src.agents.production_communication_runner import build_foundry_production_agents
 from src.agents.production_settings import build_foundry_production_settings
 from src.config.foundry_deployment import build_foundry_deployment_configuration
@@ -26,6 +26,7 @@ from src.persistence.azure_sql.pending_approval_store import AzureSqlPendingAppr
 from src.runtime.execution_affinity import require_identifier
 from src.runtime.incident_continuation_codec import ContinuationPayloadCodec
 from src.runtime.incident_first_start import run_first_triage
+from src.runtime.recovered_triage import run_recovered_triage
 from src.runtime.procedure.authorized_approval import AuthorizedApprovalInvocation
 from src.workflows.incident_resolution.checkpoint_storage import admitted_incident_checkpoint_allowed_types
 from src.workflows.incident_resolution.initial_triage import build_initial_triage_workflow
@@ -39,7 +40,13 @@ class AlertWorker:
     conversation_id: str
     passage_reviews: AzureSqlPassageReviewStore | None = None
     knowledge_recoveries: AzureSqlKnowledgeRecoveryStore | None = None
-    recovery_agent_factory: Callable[..., ReservedKnowledgeAgent] | None = None
+    recovery_agent_factory: Callable[..., RecoveryGraphAgents] | None = None
+
+    async def recover(self, execution_id, origin):
+        if self.recovery_agent_factory is None or self.knowledge_recoveries is None:
+            raise ValueError("The installation has no Knowledge recovery policy.")
+        return await run_recovered_triage(store=self.knowledge_recoveries, execution_id=execution_id, origin=origin,
+                                          agent_factory=self.recovery_agent_factory, workflow_factory=self.workflow_factory)
 
     async def consume(self, execution_id=None):
         if execution_id is not None:
@@ -139,11 +146,11 @@ def build_alert_worker(environment):
     if reviews is not None:
         recoveries = AzureSqlKnowledgeRecoveryStore(connection_factory=connect, execution_affinity=scope,
                         deployment=deployment, allowed_checkpoint_types=first_start_checkpoint_types())
-        recovery_factory = partial(ReservedKnowledgeAgent, store=recoveries, deployment=deployment,
-                                   policy=evidence_policy.knowledge,
+        recovery_factory = partial(RecoveryGraphAgents, store=recoveries, deployment=deployment,
+                                   evidence_policy=evidence_policy,
                                    credential_factory=partial(ManagedIdentityCredential, client_id=foundry.managed_identity_client_id))
     return AlertWorker(AzureSqlFirstStartStore(connection_factory=connect, execution_affinity=scope),
-                       partial(build_initial_triage_workflow, agents, scope, executions,
+                       partial(build_initial_triage_workflow, agents=agents, affinity=scope, execution_store=executions,
                                evidence_policy=evidence_policy),
                        AzureSqlCheckpointStorage(connection_factory=connect, allowed_checkpoint_types=sorted(first_start_checkpoint_types())),
                        conversation, passage_reviews=reviews,

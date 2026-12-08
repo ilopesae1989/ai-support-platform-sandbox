@@ -3,7 +3,7 @@ import asyncio
 import json
 from hashlib import sha256
 import re
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from agent_framework.foundry import FoundryAgent
 from azure.ai.projects.aio import AIProjectClient
@@ -11,7 +11,7 @@ import httpx
 
 from src.agents.catalog import AgentKey
 from src.agents.contracts import KnowledgeResult
-from src.agents.foundry_agents import FoundryAgents
+from src.agents.foundry_agents import FoundryAgents, InvalidTriageJson
 
 
 class RecoveryReconciliationRequired(RuntimeError):
@@ -32,20 +32,21 @@ def _tokens(usage, key):
 
 
 class _ReservedTransport(httpx.AsyncBaseTransport):
-    def __init__(self, inner, record, endpoint, policy, receipt, message):
+    def __init__(self, inner, record, endpoint, definition, policy, client_id, message):
         self.inner = inner
         self.record = record
-        self.url = f"{endpoint}/agents/{policy.agent}/endpoint/protocols/openai/responses?api-version=v1"
+        self.url = f"{endpoint}/agents/{definition.name}/endpoint/protocols/openai/responses?api-version=v1"
         self.message = message
         self.policy = policy
-        self.client_id = receipt.client_request_id
+        self.definition = definition
+        self.client_id = client_id
         self.sent = False
         self.failure = None
 
     async def handle_async_request(self, request):
         if (self.sent or str(request.url) != self.url or request.method != "POST"
                 or request.headers.get("x-ms-client-request-id") != self.client_id
-                or request.headers.get("x-agent-version-override") != self.policy.version):
+                or request.headers.get("x-agent-version-override") != self.definition.version):
             raise RecoveryRejected("unexpected_request")
         # No await before claiming the one HTTP dispatch on this transport.
         self.sent = True
@@ -82,7 +83,7 @@ class _ReservedTransport(httpx.AsyncBaseTransport):
             error = data.get("error")
             code = error.get("code") if isinstance(error, dict) else None
             safe_codes = ("tool_user_error", "tool_server_error", "rate_limit_exceeded", "invalid_request_error", "server_error")
-            reference = {"type":"agent_reference", "name":self.policy.agent, "version":self.policy.version}
+            reference = {"type":"agent_reference", "name":self.definition.name, "version":self.definition.version}
             match = data.get("agent_reference") == reference
             await self.record("respuesta", input_tokens=inp, output_tokens=out, response_id=rid,
                               response_status=status if status in ("completed", "failed", "incomplete", "cancelled") else None,
@@ -128,6 +129,7 @@ class ReservedKnowledgeAgent:
             raise ValueError("Recovery store belongs to another deployment.")
         self.store, self.origin, self.execution_id = store, origin, execution_id
         self.endpoint, self.policy = deployment.project_endpoint, policy
+        self.definition = definition
         self.credential_factory = credential_factory
         self.transport_factory = transport_factory
 
@@ -141,26 +143,66 @@ class ReservedKnowledgeAgent:
         if len(set((*ids, self.origin.original_attempt_id))) != 3 or any(str(UUID(i)) != i for i in ids):
             raise ValueError("Invalid recovery request identity.")
 
+        result, response = await self._request_for_role(message, receipt, self.definition, self.policy, receipt.client_request_id, AgentKey.KNOWLEDGE)
+        self._validated_knowledge = receipt, response.response_id
+        return result, response
+
+    async def _request_for_role(self, message, receipt, definition, policy, client_id, role):
         async def record(phase, **fields):
-            await asyncio.to_thread(self.store.record_event, self.execution_id, receipt, phase, **fields)
+            await asyncio.to_thread(self.store.record_event, self.execution_id, receipt, phase, role=role, **fields)
 
         await record("entrada_agente")
         inner = self.transport_factory() if self.transport_factory else httpx.AsyncHTTPTransport(retries=0, trust_env=False)
-        wire = _ReservedTransport(inner, record, self.endpoint, self.policy, receipt, message)
+        wire = _ReservedTransport(inner, record, self.endpoint, definition, policy, client_id, message)
         try:
             async with (httpx.AsyncClient(transport=wire, follow_redirects=False, trust_env=False) as http,
                         self.credential_factory() as credential,
                         AIProjectClient(endpoint=self.endpoint, credential=credential, allow_preview=True) as project):
-                agent = FoundryAgent(project_client=_ProjectForReservedRequest(project, http), agent_name=self.policy.agent,
-                                     agent_version=self.policy.version, allow_preview=True, timeout=120.0,
-                                     default_headers={"x-ms-client-request-id": receipt.client_request_id,
-                                                      "x-agent-version-override": self.policy.version},
+                agent = FoundryAgent(project_client=_ProjectForReservedRequest(project, http), agent_name=definition.name,
+                                     agent_version=definition.version, allow_preview=True, timeout=120.0,
+                                     default_headers={"x-ms-client-request-id": client_id,
+                                                      "x-agent-version-override": definition.version},
                                      default_options={"extra_body":{"max_tool_calls":1, "parallel_tool_calls":False, "max_output_tokens":1536}})
                 response = await agent.run(message)
+                if role == AgentKey.ALERT_TRIAGE:
+                    return FoundryAgents.parse_triage_response(definition, response)
                 payload = FoundryAgents._parse_json(FoundryAgents._extract_json_text(response))
                 result = KnowledgeResult.model_validate(payload)
+        except InvalidTriageJson as exc:
+            exc.response_id = response.response_id
+            raise
         except BaseException:
             await record("salida_agente", consumer_state=wire.failure or "unconfirmed")
             raise
         await record("salida_agente", consumer_state="validado_por_consumidor")
         return result, response
+
+
+class RecoveryGraphAgents(ReservedKnowledgeAgent):
+    def __init__(self, *, deployment, evidence_policy, **kwargs):
+        super().__init__(deployment=deployment, policy=evidence_policy.knowledge, **kwargs)
+        self._triage = deployment.catalog[AgentKey.ALERT_TRIAGE]
+        self._triage_policy = evidence_policy
+        self._validated_knowledge = None
+        self._terminal = None
+
+    async def run_alert_triage_with_response(self, message):
+        if self._validated_knowledge is None:
+            raise RecoveryReconciliationRequired("Triage requires Knowledge from this invocation.")
+        receipt, knowledge_id = self._validated_knowledge
+        self._validated_knowledge = None
+        client_id = str(uuid5(UUID(receipt.client_request_id), "alert_triage"))
+        try:
+            result, response = await self._request_for_role(
+                message, receipt, self._triage, self._triage_policy, client_id, AgentKey.ALERT_TRIAGE)
+        except InvalidTriageJson as exc:
+            self._terminal = receipt, knowledge_id, exc.response_id, "invalid_json"
+            raise
+        self._terminal = receipt, knowledge_id, response.response_id, "validated"
+        return result, response
+
+    def finish(self, outcome):
+        if self._terminal is None:
+            raise RecoveryReconciliationRequired("The graph has no verified terminal response.")
+        receipt, knowledge_id, triage_id, status = self._terminal
+        return self.store.finish_recovery(self.execution_id, self.origin, receipt, knowledge_id, triage_id, status, outcome)
