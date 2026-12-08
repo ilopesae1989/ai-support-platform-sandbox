@@ -1,0 +1,9 @@
+{
+  "version": "e3_knowledge_recovery_access_v1",
+  "recovery_table": "dbo.e3_knowledge_recoveries",
+  "recovery_read": ["execution_id", "original_attempt_id", "checkpoint_id", "checkpoint_sha256", "graph_sha256", "prompt_sha256", "affinity_sha256", "owner_sha256", "recovery_attempt_id", "client_request_id"],
+  "recovery_insert": true,
+  "events_table": "dbo.e3_foundry_request_events",
+  "events_read": ["execution_id", "attempt_id", "agent_role", "agent_name", "agent_version", "phase", "client_request_id", "http_status", "response_id", "response_status", "service_code", "consumer_state"],
+  "migration": "e3_knowledge_recovery_v1"
+}
