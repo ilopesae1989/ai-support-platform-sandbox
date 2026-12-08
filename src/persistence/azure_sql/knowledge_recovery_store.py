@@ -125,3 +125,38 @@ class AzureSqlKnowledgeRecoveryStore:
 
             return access_claim(cursor, execution_id, origin, self._scope.fingerprint, owner,
                                 verify_origin, reserve=reserve)
+
+    @property
+    def deployment_fingerprint(self):
+        return self._scope.foundry_sha256
+
+    def record_event(self, execution_id, receipt, phase, **fields):
+        """Commit each observation against the exact recovery row before returning."""
+        definition = self._roles[AgentKey.KNOWLEDGE.value]
+        optional = ("http_status", "apim_request_id", "x_request_id", "x_ms_request_id",
+                    "response_id", "response_status", "service_code", "body_format",
+                    "consumer_state", "input_tokens", "output_tokens")
+        if (receipt.state != "reserved" or set(fields).difference(optional)
+                or phase not in ("entrada_agente", "envio_reservado", "cabeceras", "respuesta", "salida_agente")):
+            raise ValueError("Invalid recovery event.")
+        params = dict(execution=execution_id, attempt=receipt.recovery_attempt_id, client=receipt.client_request_id,
+                      name=definition.name, version=definition.version, phase=phase, affinity=self._scope.fingerprint)
+        params.update({key: fields.get(key) for key in optional})
+        with self._starts._transaction() as cursor:
+            cursor.execute("""
+                INSERT INTO dbo.e3_foundry_request_events
+                (execution_id,attempt_id,agent_role,agent_name,agent_version,phase,client_request_id,
+                 http_status,apim_request_id,x_request_id,x_ms_request_id,response_id,response_status,
+                 service_code,body_format,consumer_state,input_tokens,output_tokens)
+                SELECT execution_id,recovery_attempt_id,'knowledge',%(name)s,%(version)s,%(phase)s,client_request_id,
+                 %(http_status)s,%(apim_request_id)s,%(x_request_id)s,%(x_ms_request_id)s,%(response_id)s,%(response_status)s,
+                 %(service_code)s,%(body_format)s,%(consumer_state)s,%(input_tokens)s,%(output_tokens)s
+                FROM dbo.e3_knowledge_recoveries WHERE execution_id=%(execution)s AND recovery_attempt_id=%(attempt)s
+                  AND client_request_id=%(client)s AND affinity_sha256=%(affinity)s
+                """, params)
+            count = cursor.rowcount
+            if count == -1:
+                cursor.execute("SELECT @@ROWCOUNT")
+                count = cursor.fetchone()[0]
+            if count != 1:
+                raise ValueError("Recovery event lacks its matching reservation.")

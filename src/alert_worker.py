@@ -1,12 +1,16 @@
 """Consume one durable alert from the installation configured for this process."""
 import argparse
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 import json
 import os
 
+from azure.identity.aio import ManagedIdentityCredential
+
 from src.agents.catalog import AgentKey
+from src.agents.knowledge_recovery import ReservedKnowledgeAgent
 from src.agents.production_communication_runner import build_foundry_production_agents
 from src.agents.production_settings import build_foundry_production_settings
 from src.config.foundry_deployment import build_foundry_deployment_configuration
@@ -35,6 +39,7 @@ class AlertWorker:
     conversation_id: str
     passage_reviews: AzureSqlPassageReviewStore | None = None
     knowledge_recoveries: AzureSqlKnowledgeRecoveryStore | None = None
+    recovery_agent_factory: Callable[..., ReservedKnowledgeAgent] | None = None
 
     async def consume(self, execution_id=None):
         if execution_id is not None:
@@ -129,14 +134,20 @@ def build_alert_worker(environment):
     executions = AzureSqlExecutionStore(connection_factory=connect, execution_affinity=scope,
                     payload_codec=ContinuationPayloadCodec(invocation_type=AuthorizedApprovalInvocation),
                     approval_store=AzureSqlPendingApprovalStore(connection_factory=connect))
+    recoveries = None
+    recovery_factory = None
+    if reviews is not None:
+        recoveries = AzureSqlKnowledgeRecoveryStore(connection_factory=connect, execution_affinity=scope,
+                        deployment=deployment, allowed_checkpoint_types=first_start_checkpoint_types())
+        recovery_factory = partial(ReservedKnowledgeAgent, store=recoveries, deployment=deployment,
+                                   policy=evidence_policy.knowledge,
+                                   credential_factory=partial(ManagedIdentityCredential, client_id=foundry.managed_identity_client_id))
     return AlertWorker(AzureSqlFirstStartStore(connection_factory=connect, execution_affinity=scope),
                        partial(build_initial_triage_workflow, agents, scope, executions,
                                evidence_policy=evidence_policy),
                        AzureSqlCheckpointStorage(connection_factory=connect, allowed_checkpoint_types=sorted(first_start_checkpoint_types())),
                        conversation, passage_reviews=reviews,
-                       knowledge_recoveries=AzureSqlKnowledgeRecoveryStore(
-                           connection_factory=connect, execution_affinity=scope, deployment=deployment,
-                           allowed_checkpoint_types=first_start_checkpoint_types()) if reviews is not None else None)
+                       knowledge_recoveries=recoveries, recovery_agent_factory=recovery_factory)
 
 
 def main(argv=None):
