@@ -1,0 +1,8 @@
+CREATE PROCEDURE dbo.e3_install_knowledge_recovery_v1
+WITH EXECUTE AS 'e3_knowledge_recovery_v1_ddl'
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF USER_NAME()<>N'e3_knowledge_recovery_v1_ddl' THROW 51201,'Module context mismatch.',1;
+${ddl}
+END;
