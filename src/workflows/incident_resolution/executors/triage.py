@@ -7,6 +7,7 @@ from agent_framework import (
 )
 
 from ..knowledge_evidence import for_triage
+from ..passage_review import manual_review_request
 from src.communication.context import (
     build_safe_communication_context,
 )
@@ -52,6 +53,7 @@ class AlertTriageExecutor(Executor):
         *,
         assess_preparation=None,
         knowledge_policy=None,
+        review_policy=None,
     ) -> None:
         super().__init__(
             id="alert_triage"
@@ -60,6 +62,7 @@ class AlertTriageExecutor(Executor):
         self._agents = agents
         self._assess_preparation = assess_preparation
         self._knowledge_policy = knowledge_policy
+        self._review_policy = review_policy
 
     @handler
     async def triage_alert(
@@ -79,6 +82,7 @@ class AlertTriageExecutor(Executor):
 
         evidence = None
         triage_error = None
+        review_request = None
         if self._assess_preparation is None:
             result = await self._agents.run_alert_triage(prompt)
         else:
@@ -106,6 +110,8 @@ class AlertTriageExecutor(Executor):
                 )
             else:
                 result, evidence = self._assess_preparation(result, response, context.alert)
+                if evidence is None:
+                    review_request = manual_review_request(result, response, self._review_policy)
 
         review_match = None
         if (self._knowledge_policy is not None and result.recommended_next_step == "knowledge_review"
@@ -118,6 +124,7 @@ class AlertTriageExecutor(Executor):
             triage=result,
             procedure_evidence=evidence,
             triage_error=triage_error,
+            documentary_review_request=review_request,
             uncited_catalog_match=review_match,
         )
 

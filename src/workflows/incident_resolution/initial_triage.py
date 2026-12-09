@@ -9,9 +9,9 @@ from src.agents.contracts import AlertTriageResult
 from src.workflows.incident_resolution.executors.classification import ClassificationExecutor
 from src.workflows.incident_resolution.executors.knowledge import KnowledgeExecutor
 from src.workflows.incident_resolution.executors.triage import AlertTriageExecutor
-from .triage_evidence import ProcedureEvidenceDecision, verify_preparation
+from .triage_evidence import ManualPassageReviewRequest, ProcedureEvidenceDecision, verify_preparation
 from .knowledge_evidence import UncitedCatalogMatch
-from .passage_review import PassageReview
+from .passage_review import PassageReview, is_manual_abstention
 from src.workflows.incident_resolution.models import (
     ClassifiedAlertContext, KnowledgeEnrichedAlertContext, TriagedAlertContext,
 )
@@ -28,6 +28,7 @@ class InitialTriageAssessment(BaseModel):
     source_severity: str | None
     triage: AlertTriageResult
     procedure_evidence: ProcedureEvidenceDecision | None = Field(default=None, exclude_if=lambda value: value is None)
+    documentary_review_request: ManualPassageReviewRequest | None = Field(default=None, exclude_if=lambda value: value is None)
     triage_error: Literal["invalid_json"] | None = Field(default=None, exclude_if=lambda value: value is None)
     uncited_catalog_match: UncitedCatalogMatch | None = Field(default=None, exclude_if=lambda value: value is None)
 
@@ -42,6 +43,10 @@ class InitialTriageAssessment(BaseModel):
     def check_source_fields(self):
         if self.triage.source_severity != self.source_severity:
             raise ValueError("Stored source severities disagree.")
+        if self.documentary_review_request and (
+            self.triage_error or self.procedure_evidence or self.uncited_catalog_match or not is_manual_abstention(self.triage)
+        ):
+            raise ValueError("Documentary review requires a valid manual abstention.")
         match = self.uncited_catalog_match
         if match is not None and (match.alert_id != self.alert_id or self.triage.execution_eligible
                                   or self.triage.recommended_next_step != "knowledge_review"):
@@ -101,6 +106,7 @@ class RecordAssessment(Executor):
         assessment = InitialTriageAssessment(
             alert_id=alert.alert_id,
             procedure_evidence=getattr(message, "procedure_evidence", None),
+            documentary_review_request=message.documentary_review_request,
             triage_error=getattr(message, "triage_error", None),
             uncited_catalog_match=getattr(message, "uncited_catalog_match", None),
             source_severity=alert.source_severity,
@@ -117,7 +123,7 @@ def build_initial_triage_workflow(agents, affinity, execution_store, *, evidence
     knowledge_policy = evidence_policy.knowledge if evidence_policy is not None else None
     knowledge = KnowledgeExecutor(agents=agents, evidence_policy=knowledge_policy)
     triage = AlertTriageExecutor(
-        agents=agents, knowledge_policy=knowledge_policy,
+        agents=agents, knowledge_policy=knowledge_policy, review_policy=evidence_policy,
         assess_preparation=partial(verify_preparation, policy=evidence_policy),
     )
     terminal = RecordAssessment(id="record_triage")

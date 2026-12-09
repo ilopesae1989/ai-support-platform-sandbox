@@ -114,6 +114,9 @@ class AlertWorker:
         result = {"execution_id":execution_id, "state":decision.state}
         if decision.outcome is not None:
             result["outcome_kind"] = decision.outcome["kind"]
+            review = decision.outcome["request"].get("documentary_review_request")
+            if result["outcome_kind"] == "initial_triage" and review:
+                result["documentary_review"] = review["purpose"]
         return result
 
 
@@ -122,6 +125,7 @@ def first_start_checkpoint_types():
         "src.workflows.incident_resolution.initial_triage:InitialTriageAssessment",
         "src.workflows.incident_resolution.triage_evidence:ProcedureEvidenceDecision",
         "src.workflows.incident_resolution.triage_evidence:CitedCatalogStep",
+        "src.workflows.incident_resolution.triage_evidence:ManualPassageReviewRequest",
         "src.workflows.incident_resolution.knowledge_evidence:KnowledgeEvidence",
         "src.workflows.incident_resolution.knowledge_evidence:UncitedCatalogMatch",
         "pydantic_core._pydantic_core:TzInfo",  # JSON-rehydrated alert timestamps with an offset.

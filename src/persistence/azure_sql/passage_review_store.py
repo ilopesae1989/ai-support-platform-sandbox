@@ -99,14 +99,17 @@ class AzureSqlPassageReviewStore:
             if outcome["kind"] != "initial_triage":
                 raise ValueError("Unexpected outcome kind.")
             attempt, document_id = self._document(cursor, execution_id, response)
-            identity = ["passage_review_v1", self._scope.installation_id, execution_id, document_id]
-            request_id = str(uuid5(attempt, _encode(identity)))
             assessment = InitialTriageAssessment.model_validate(outcome["request"])
+            review_request = assessment.documentary_review_request
+            purpose = review_request.purpose if review_request else "passage_review_v1"
+            identity = [purpose, self._scope.installation_id, execution_id, document_id]
+            request_id = str(uuid5(attempt, _encode(identity)))
             plan = assessment.prepare_passage_review(
                 admitted=admitted, affinity=self._scope, policy=self._policy,
                 response=response, expected_response_id=document_id, request_id=request_id,
             )
             manifest = _encode({
+                **({"purpose": purpose} if review_request else {}),
                 "documentary_response_id": document_id,
                 "affinity_sha256": plan.affinity_sha256, "policy_sha256": plan.policy_sha256,
                 "input_sha256": plan.input_sha256, "assessment_sha256": plan.assessment_sha256,
