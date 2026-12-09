@@ -28,6 +28,9 @@ class RecoveryCursor(Cursor):
         if "SELECT TOP (2)" in sql:
             sql = sql.replace("SELECT TOP (2)", "SELECT").replace("JSON_VALUE", "json_extract").replace("=N'", "='")
             sql = sql.replace(" COLLATE Latin1_General_100_BIN2", "") + " LIMIT 2"
+        if "OUTPUT inserted.execution_id" in sql:
+            sql = (sql.replace("OUTPUT inserted.execution_id", "").replace("SYSUTCDATETIME()", "CURRENT_TIMESTAMP")
+                   .replace("CONVERT(uniqueidentifier,%(token)s)", "%(token)s") + " RETURNING execution_id")
         return super().execute(sql, parameters)
 
 
@@ -77,9 +80,10 @@ def recovery(case):
                          "completed" if stage=="respuesta" and success else None,
                          "tool_user_error" if stage=="respuesta" and not success else None,
                          ("validado_por_consumidor" if success else "FOUNDRY_HTTP_400") if stage=="salida_agente" else None))
-    def store(*,lost=False,scope=case.scope):
+    catalog["alert_triage"] = SimpleNamespace(name="agent-triage", version="15")
+    def store(*,lost=False,scope=case.scope,binding=None):
         return AzureSqlKnowledgeRecoveryStore(connection_factory=partial(RecoveryConnection,case.path,lost),
-                   execution_affinity=scope, deployment=SimpleNamespace(fingerprint=scope.foundry_sha256,catalog=catalog),
+                   execution_affinity=scope, release_binding=binding, deployment=SimpleNamespace(fingerprint=scope.foundry_sha256,catalog=catalog),
                    allowed_checkpoint_types=first_start_checkpoint_types())
     return origin, store
 
@@ -137,3 +141,46 @@ def test_foreign_or_unconfirmed_input_blocks_reservation(case,recovery,change):
     with pytest.raises((ValueError,LookupError)):
         store.reserve(case.eid,origin)
     assert execute(case,"SELECT COUNT(*) FROM e3_knowledge_recoveries")==[(0,)]
+
+def test_terminal_marker_requires_atomic_outcome(case, recovery):
+    from src.agents.catalog import AgentKey
+    origin, make = recovery
+    store = make()
+    winner = store.reserve(case.eid, origin)
+    for state in ("validado_por_consumidor", "invalid_json"):
+        with pytest.raises(ValueError, match="commit with its outcome"):
+            store.record_event(case.eid, winner, "salida_agente", role=AgentKey.ALERT_TRIAGE, consumer_state=state)
+    assert store.resume_state(case.eid, origin) == ("reconcile", None)
+
+
+def test_failed_final_update_rolls_back_marker_and_lost_ack_recovers(case, recovery):
+    from src.agents.catalog import AgentKey
+    from src.runtime.incident_first_start import triage_outcome
+    from src.workflows.incident_resolution.initial_triage import InitialTriageAssessment
+    origin, make = recovery
+    store = make()
+    winner = store.reserve(case.eid, origin)
+    for role in (AgentKey.KNOWLEDGE, AgentKey.ALERT_TRIAGE):
+        store.record_event(case.eid, winner, "entrada_agente", role=role)
+        store.record_event(case.eid, winner, "envio_reservado", role=role)
+        store.record_event(case.eid, winner, "cabeceras", role=role, http_status=200)
+        store.record_event(case.eid, winner, "respuesta", role=role, response_id="resp_"+role.value, response_status="completed")
+    store.record_event(case.eid, winner, "salida_agente", consumer_state="validado_por_consumidor")
+    triage = create_context(procedure_match="none", execution_eligible=False, recommended_next_step="manual_analysis",
+                            procedure_found=False).triage.model_copy(update={"source_severity":case.alert.source_severity})
+    assessment = InitialTriageAssessment(alert_id=case.alert.alert_id, source_severity=case.alert.source_severity, triage=triage)
+    outcome = triage_outcome(assessment, case.alert.alert_id)
+    args = (case.eid, origin, winner, "resp_knowledge", "resp_alert_triage", "validated", outcome)
+    execute(case, "CREATE TRIGGER broken BEFORE UPDATE OF outcome_json ON incident_workflow_starts BEGIN SELECT RAISE(ABORT,'fault'); END")
+    with pytest.raises(sqlite3.IntegrityError):
+        store.finish_recovery(*args)
+    assert execute(case, "SELECT count(*) FROM e3_foundry_request_events WHERE attempt_id=?", (winner.recovery_attempt_id,)) == [(9,)]
+    assert store.resume_state(case.eid, origin) == ("reconcile", None)
+    execute(case, "DROP TRIGGER broken")
+    with pytest.raises(OSError):
+        make(lost=True).finish_recovery(*args)
+    assert make().resume_state(case.eid, origin) == ("recorded", outcome)
+    assert store.finish_recovery(*args) == outcome
+    execute(case, "UPDATE e3_foundry_request_events SET consumer_state='invalid_json' WHERE agent_role='alert_triage' AND phase='salida_agente'")
+    with pytest.raises(ValueError, match="Unconfirmed terminal receipt"):
+        store.resume_state(case.eid, origin)

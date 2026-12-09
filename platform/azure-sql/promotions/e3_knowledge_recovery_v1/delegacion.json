@@ -1,0 +1,14 @@
+{
+  "crear_principal": "CREATE USER [e3_knowledge_recovery_v1_ddl] WITHOUT LOGIN;",
+  "permisos_internos": [
+    "GRANT CREATE TABLE TO [e3_knowledge_recovery_v1_ddl]",
+    "GRANT ALTER ON SCHEMA::dbo TO [e3_knowledge_recovery_v1_ddl]",
+    "GRANT REFERENCES ON OBJECT::dbo.workflow_checkpoints (checkpoint_id) TO [e3_knowledge_recovery_v1_ddl]",
+    "GRANT REFERENCES ON OBJECT::dbo.e3_foundry_request_events (execution_id,attempt_id,agent_role,phase) TO [e3_knowledge_recovery_v1_ddl]"
+  ],
+  "conceder_ejecucion": "GRANT EXECUTE ON OBJECT::dbo.e3_install_knowledge_recovery_v1 TO __MIGRADOR__",
+  "retirar": [
+    "DROP PROCEDURE dbo.e3_install_knowledge_recovery_v1;",
+    "DROP USER [e3_knowledge_recovery_v1_ddl];"
+  ]
+}

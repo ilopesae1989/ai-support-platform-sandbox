@@ -67,6 +67,15 @@ class ReviewedCriticality(ReviewedEventPassage):
 
 
 
+class ManualPassageReviewRequest(BaseModel):
+    """Host receipt for the unannotated message and its own retrieval."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    purpose: Literal["manual_abstention_v1"] = "manual_abstention_v1"
+    response_id: Annotated[str, Field(min_length=1)]
+    message_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    retrieval_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
 class TriageEvidencePolicy(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, str_min_length=1)
     server_label: str
@@ -74,6 +83,17 @@ class TriageEvidencePolicy(BaseModel):
     knowledge: KnowledgeEvidencePolicy | None = Field(default=None, exclude_if=lambda value: value is None)
     reviewed_passages: tuple[ReviewedPassage, ...]
     reviewed_criticalities: tuple[ReviewedCriticality, ...] = ()
+    manual_passage_review: Literal["manual_abstention_v1"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+
+    @model_validator(mode="after")
+    def check_review_catalog(self):
+        if self.manual_passage_review and not (
+            self.knowledge and any(doc.catalog_step and doc.version for doc in self.knowledge.documents)
+        ):
+            raise ValueError("Manual passage review requires a versioned catalog step.")
+        return self
 
 
 class CitedCatalogStep(CatalogStepReference):
