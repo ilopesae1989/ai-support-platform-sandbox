@@ -49,14 +49,21 @@ AND JSON_VALUE(payload_json,'$.state.incident_execution_id') COLLATE Latin1_Gene
 
 
 class AzureSqlKnowledgeRecoveryStore:
-    def __init__(self, *, connection_factory, execution_affinity, deployment, allowed_checkpoint_types):
+    def __init__(self, *, connection_factory, execution_affinity, deployment, allowed_checkpoint_types, release_binding=None):
         self._starts = AzureSqlFirstStartStore(connection_factory=connection_factory, execution_affinity=execution_affinity)
+        self._binding = release_binding
         self._scope = execution_affinity
         if deployment.fingerprint != execution_affinity.foundry_sha256:
             raise ValueError("Agent deployment differs from admission.")
         self._roles = {key.value: deployment.catalog[key] for key in (AgentKey.CLASSIFICATION, AgentKey.KNOWLEDGE)}
         self._triage = deployment.catalog.get(AgentKey.ALERT_TRIAGE)
         self._codec = WorkflowCheckpointCodec(allowed_types=frozenset(allowed_checkpoint_types))
+
+    def _admission(self, cursor, eid):
+        admitted, owner, raw = self._starts._admitted(cursor, eid)
+        if self._binding is not None:
+            self._binding.verify_owner(eid, owner)
+        return admitted, owner, raw
 
     def _check_events(self, cursor, execution_id, origin):
         cursor.execute(_EVENTS, {"execution":execution_id})
@@ -117,7 +124,9 @@ class AzureSqlKnowledgeRecoveryStore:
         if not isinstance(origin, KnowledgeRecoveryOrigin):
             raise TypeError("An explicit recovery origin is required.")
         with self._starts._transaction() as cursor:
-            admitted, owner, outcome = self._starts._admitted(cursor, execution_id)
+            if self._binding is not None:
+                self._binding.verify_origin(execution_id, origin)
+            admitted, owner, outcome = self._admission(cursor, execution_id)
             if owner is None:
                 raise ValueError("Original workflow start was not reserved.")
             owner = str(owner).lower()
@@ -140,6 +149,8 @@ class AzureSqlKnowledgeRecoveryStore:
                 and fields.get("consumer_state") in ("validado_por_consumidor", "invalid_json")):
             raise ValueError("A terminal Triage response must commit with its outcome.")
         with self._starts._transaction() as cursor:
+            if self._binding is not None:
+                self._admission(cursor, execution_id)
             self._write_event(cursor, execution_id, receipt, phase, role, fields)
 
     def _write_event(self, cursor, execution_id, receipt, phase, role, fields):
@@ -180,7 +191,9 @@ class AzureSqlKnowledgeRecoveryStore:
     def _current(self, cursor, eid, origin):
         if not isinstance(origin, KnowledgeRecoveryOrigin):
             raise TypeError("An explicit recovery origin is required.")
-        admitted, owner, raw = self._starts._admitted(cursor, eid)
+        if self._binding is not None:
+            self._binding.verify_origin(eid, origin)
+        admitted, owner, raw = self._admission(cursor, eid)
         if owner is None:
             raise ValueError("Missing start owner.")
         owner = str(owner).lower()

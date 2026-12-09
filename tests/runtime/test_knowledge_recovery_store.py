@@ -81,9 +81,9 @@ def recovery(case):
                          "tool_user_error" if stage=="respuesta" and not success else None,
                          ("validado_por_consumidor" if success else "FOUNDRY_HTTP_400") if stage=="salida_agente" else None))
     catalog["alert_triage"] = SimpleNamespace(name="agent-triage", version="15")
-    def store(*,lost=False,scope=case.scope):
+    def store(*,lost=False,scope=case.scope,binding=None):
         return AzureSqlKnowledgeRecoveryStore(connection_factory=partial(RecoveryConnection,case.path,lost),
-                   execution_affinity=scope, deployment=SimpleNamespace(fingerprint=scope.foundry_sha256,catalog=catalog),
+                   execution_affinity=scope, release_binding=binding, deployment=SimpleNamespace(fingerprint=scope.foundry_sha256,catalog=catalog),
                    allowed_checkpoint_types=first_start_checkpoint_types())
     return origin, store
 

@@ -14,6 +14,7 @@ from src.agents.knowledge_recovery import RecoveryGraphAgents
 from src.agents.production_communication_runner import build_foundry_production_agents
 from src.agents.production_settings import build_foundry_production_settings
 from src.config.foundry_deployment import build_foundry_deployment_configuration
+from src.config.knowledge_recovery_release import KnowledgeRecoveryBinding
 from src.config.procedure_configuration import build_procedure_configuration
 from src.config.release_identity import build_execution_affinity
 from src.persistence.azure_sql.checkpoint_storage import AzureSqlCheckpointStorage
@@ -42,11 +43,29 @@ class AlertWorker:
     knowledge_recoveries: AzureSqlKnowledgeRecoveryStore | None = None
     recovery_agent_factory: Callable[..., RecoveryGraphAgents] | None = None
 
+    recovery_workflow_factory: Callable | None = None
+
+    recovery_binding: KnowledgeRecoveryBinding | None = None
+
+    def inspect_bound_recovery(self):
+        binding = self.recovery_binding
+        if binding is None or self.recovery_workflow_factory is None or self.knowledge_recoveries is None:
+            raise ValueError("An explicit recovery release binding is required.")
+        state, value = self.knowledge_recoveries.resume_state(binding.execution_id, binding.origin)
+        graph = self.recovery_workflow_factory()
+        if graph.graph_signature_hash != binding.origin.graph_sha256 or (
+                state == "available" and graph.graph_signature_hash != value.graph_signature_hash):
+            raise ValueError("Recovery graph differs from the original checkpoint.")
+        return {"execution_id": binding.execution_id, "state": state,
+                "executor_affinity_sha256": binding.executor_affinity_sha256,
+                "admitted_affinity_sha256": binding.admitted.fingerprint,
+                "graph_sha256": graph.graph_signature_hash}
+
     async def recover(self, execution_id, origin):
         if self.recovery_agent_factory is None or self.knowledge_recoveries is None:
             raise ValueError("The installation has no Knowledge recovery policy.")
         return await run_recovered_triage(store=self.knowledge_recoveries, execution_id=execution_id, origin=origin,
-                                          agent_factory=self.recovery_agent_factory, workflow_factory=self.workflow_factory)
+                                          agent_factory=self.recovery_agent_factory, workflow_factory=self.recovery_workflow_factory or self.workflow_factory)
 
     async def consume(self, execution_id=None):
         if execution_id is not None:
@@ -109,7 +128,7 @@ def first_start_checkpoint_types():
     }
 
 
-def build_alert_worker(environment):
+def build_alert_worker(environment, *, recovery_binding: KnowledgeRecoveryBinding | None = None):
     conversation = environment.get("ALERT_TRIAGE_CONVERSATION_ID")
     if type(conversation) is not str or not conversation or conversation != conversation.strip():
         raise ValueError("An exact trusted ALERT_TRIAGE_CONVERSATION_ID is required.")
@@ -124,6 +143,12 @@ def build_alert_worker(environment):
         expected = evidence_policy.knowledge
         if (selected.name, selected.version) != (expected.agent, expected.version):
             raise ValueError("Knowledge evidence policy requires the selected Knowledge agent name and version.")
+    recovery_scope = scope
+    if recovery_binding is not None:
+        recovery_binding.verify_executor(scope)
+        if evidence_policy is None or evidence_policy.knowledge is None:
+            raise ValueError("The recovery binding requires a Knowledge evidence policy.")
+        recovery_scope = recovery_binding.admitted
     foundry = build_foundry_production_settings(environment)
     sql = AzureSqlManagedIdentitySettings(environment["AZURE_SQL_SERVER"], environment["AZURE_SQL_DATABASE"],
                                          environment["AZURE_SQL_MANAGED_IDENTITY_CLIENT_ID"])
@@ -144,7 +169,8 @@ def build_alert_worker(environment):
     recoveries = None
     recovery_factory = None
     if reviews is not None:
-        recoveries = AzureSqlKnowledgeRecoveryStore(connection_factory=connect, execution_affinity=scope,
+        recoveries = AzureSqlKnowledgeRecoveryStore(connection_factory=connect, execution_affinity=recovery_scope,
+                        release_binding=recovery_binding,
                         deployment=deployment, allowed_checkpoint_types=first_start_checkpoint_types())
         recovery_factory = partial(RecoveryGraphAgents, store=recoveries, deployment=deployment,
                                    evidence_policy=evidence_policy,
@@ -154,7 +180,9 @@ def build_alert_worker(environment):
                                evidence_policy=evidence_policy),
                        AzureSqlCheckpointStorage(connection_factory=connect, allowed_checkpoint_types=sorted(first_start_checkpoint_types())),
                        conversation, passage_reviews=reviews,
-                       knowledge_recoveries=recoveries, recovery_agent_factory=recovery_factory)
+                       knowledge_recoveries=recoveries, recovery_agent_factory=recovery_factory, recovery_binding=recovery_binding,
+                       recovery_workflow_factory=partial(build_initial_triage_workflow, agents=agents, affinity=recovery_scope,
+                           execution_store=None, evidence_policy=evidence_policy) if recovery_binding is not None else None)
 
 
 def main(argv=None):
@@ -163,7 +191,16 @@ def main(argv=None):
     mode.add_argument("--check-config", action="store_true", help="Validate the installation and build the graph locally")
     mode.add_argument("--once", action="store_true", help="Process at most one queued or pending alert")
     mode.add_argument("--execution-id", help="Process this exact admitted or pending inbox ID")
+    mode.add_argument("--inspect-recovery-binding", metavar="FILE", help="Verify one release pairing and read the checkpoint")
+    parser.add_argument("--binding-sha256", help="Expected SHA-256 from the installation manifest")
     args = parser.parse_args(argv)
+    if bool(args.inspect_recovery_binding) != bool(args.binding_sha256):
+        parser.error("--inspect-recovery-binding and --binding-sha256 must be used together")
+    if args.inspect_recovery_binding:
+        binding = KnowledgeRecoveryBinding.load(args.inspect_recovery_binding, args.binding_sha256)
+        worker = build_alert_worker(os.environ, recovery_binding=binding)
+        print(json.dumps(worker.inspect_bound_recovery(), sort_keys=True))
+        return 0
     worker = build_alert_worker(os.environ)
     if args.check_config:
         worker.workflow_factory()
