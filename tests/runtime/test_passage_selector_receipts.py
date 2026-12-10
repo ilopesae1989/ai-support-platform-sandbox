@@ -1,0 +1,228 @@
+"""Use the real sync Foundry SDK, an offline HTTP transport and the disk-backed review store."""
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from dataclasses import replace
+import json
+import socket
+import sqlite3
+
+from azure.core.credentials import AccessToken
+import httpx
+import openai
+import pytest
+
+from src.agents import passage_selector as selector
+from tests.runtime.test_passage_review_store import sample, sqlite_schema
+from tests.runtime.test_triage_evidence import passage_review
+
+
+class Credential:
+    def get_token(self, *args, **kwargs):
+        return AccessToken("fixture", 4000000000)
+
+
+@pytest.fixture
+def case(sample, passage_review, tmp_path, monkeypatch):
+    def offline(*args):
+        raise AssertionError("Unexpected network access")
+    monkeypatch.setattr(socket.socket, "connect", offline)
+    path = tmp_path / "review.db"
+    with sqlite3.connect(path) as db:
+        db.executescript(sqlite_schema("e3_passage_selector_receipts_v1.sql"))
+    sample.store()._deployment.project_endpoint = "https://fixture.services.ai.azure.com/api/projects/example"
+    plan = sample.store().read(*sample.params).plan
+    alert = passage_review[1]["admitted"].alert
+    body = selector.request_body(plan, alert)
+    binding = selector.SelectorBinding(plan.request_id, plan.fingerprint, selector.digest(body), "a"*64, "18")
+    reference = {"type": "agent_reference", "name": "triage", "version": "18"}
+    rid = "resp_selector_example"
+    reply = {"id": rid, "object": "response", "created_at": 1, "model": "fixture",
+             "status": "completed", "error": None, "metadata": binding.metadata(), "agent_reference": reference,
+             "output": [{"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                         "content": [{"type": "output_text", "text": '{"pasaje":"ninguno"}', "annotations": []}]}],
+             "usage": {"input_tokens": 103, "output_tokens": 13, "total_tokens": 116}}
+    calls = []
+    def handler(req):
+        calls.append(req.method)
+        assert req.headers["x-agent-version-override"] == binding.version
+        if req.method == "POST":
+            assert req.headers["x-ms-client-request-id"] == plan.request_id
+            assert json.loads(req.content) == dict(body, metadata=binding.metadata(), store=True)
+        return httpx.Response(200, json=reply, headers={"x-request-id":"b"*32, "authorization":"never-persist"})
+    def run(fn=handler, pin=binding):
+        return sample.store().select_passage(*sample.params, binding=pin, credential=Credential(),
+                                              transport_factory=lambda: httpx.MockTransport(fn))
+    def events():
+        return {key: json.loads(raw) for key, raw in sample.query("SELECT event,payload_json FROM e3_passage_selector_receipts")}
+    return sample, binding, reply, calls, handler, run, events
+
+
+@pytest.mark.parametrize("pick", [True, False])
+def test_success_and_redelivery(case, pick):
+    sample, binding, reply, calls, _, run, events = case
+    if pick:
+        reply["output"][0]["content"][0]["text"] = json.dumps({"pasaje": binding.map_sha256[:16]+"-1"})
+    state = run()
+    assert state.state == "recorded" and state.card["review_only"] is True and bool(state.card["match"]) == pick
+    assert run() == state and calls == ["POST","GET"]
+    facts = events()
+    assert set(facts) == {"dispatch","headers","body"}
+    assert facts["headers"]["x-request-id"] == "b"*32 and facts["body"]["input_tokens"] == 103
+    assert facts["body"]["output_tokens"] == 13 and facts["body"]["mcp_calls"] == 0
+    assert all(v not in json.dumps(facts) for v in ("never-persist", '{"pasaje"', '"opciones"', 'msg_1'))
+    assert sample.query("SELECT outcome_json FROM incident_workflow_starts WHERE execution_id='wf-1'") == [(sample.outcome,)]
+
+
+@pytest.mark.parametrize("defect", ["wrong_selection","wrong_metadata","tool","wrong_version","wrong_source_id"])
+def test_surviving_receipt_is_not_a_card(case, defect):
+    sample, binding, reply, calls, handler, run, events = case
+    if defect == "wrong_selection": reply["output"][0]["content"][0]["text"] = '{"pasaje":"unlisted"}'
+    if defect == "wrong_metadata": reply["metadata"]["request_id"]="not-ours"
+    if defect == "tool": reply["output"]=[{"type":"mcp_call","id":"tool1"}]
+    if defect == "wrong_version": reply["agent_reference"]["version"]="9"
+    if defect == "wrong_source_id": reply["id"]=sample.params[1].response_id
+    with pytest.raises(ValueError): run()
+    assert "body" in events() and events()["body"]["http_status"]==200 and calls == ["POST"]
+    assert sample.store().read(*sample.params).state=="unconfirmed"
+    try: run()
+    except ValueError: pass
+    assert calls.count("POST")==1 and sample.store().read(*sample.params).state=="unconfirmed"
+
+
+@pytest.mark.parametrize("status", [400,429,503])
+def test_service_error(case,status):
+    sample, _, _, _, _, run, events = case
+    calls=[]
+    def handler(req):
+        calls.append(req.method)
+        return httpx.Response(status, json={"error":{"code":"invalid_request_error","message":"secret"}})
+    with pytest.raises(openai.APIStatusError): run(handler)
+    assert run(handler).state == "unconfirmed" and calls == ["POST"]
+    assert events()["headers"]["http_status"] == status
+    assert events()["body"]["service_code"] == "invalid_request_error" and events()["body"]["input_tokens"] is None
+    assert "secret" not in json.dumps(events())
+
+
+def test_no_headers(case):
+    _, _, _, _, _, run, events = case
+    calls=[]
+    def handler(req):
+        calls.append(req.method)
+        raise httpx.ReadTimeout("fixture",request=req)
+    with pytest.raises(openai.APIConnectionError): run(handler)
+    assert events()["interrupted"]["at"] == "before_headers" and "body" not in events()
+    assert run(handler).state == "unconfirmed" and calls == ["POST"]
+
+
+def test_headers_but_incomplete_body(case):
+    _, _, _, _, _, run, events = case
+    class Broken(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"{"
+            raise httpx.ReadError("fixture")
+    with pytest.raises(openai.APIConnectionError):run(lambda req:httpx.Response(200,stream=Broken()))
+    assert set(events())=={"dispatch","headers","interrupted"} and events()["interrupted"]["at"]=="body"
+
+
+def test_recover_after_failure_before_get(case):
+    sample, _, _, calls, handler, run, events = case
+    def interrupt(req):
+        if req.method=="GET":
+            raise httpx.ConnectError("fixture")
+        return handler(req)
+    with pytest.raises(openai.APIConnectionError):run(interrupt)
+    assert set(events())=={"dispatch","headers","body"} and sample.store().read(*sample.params).state=="unconfirmed"
+    assert run().state=="recorded" and calls == ["POST","GET"]
+
+
+def test_legacy_and_conflict(case):
+    sample, binding, _, calls, _, run, events = case
+    with pytest.raises(ValueError): run(pin=replace(binding, input_sha256="b"*64))
+    assert sample.store().read(*sample.params).state=="available"
+    sample.store().reserve(*sample.params)
+    assert run().state=="unconfirmed" and not events() and not calls
+
+
+def test_competing_consumers(case):
+    _, _, _, calls, _, run, _ = case
+    with ThreadPoolExecutor(2) as pool:
+        states = list(pool.map(lambda _:run().state,range(2)))
+    assert "recorded" in states and calls.count("POST")==1
+
+
+def test_changed_get_never_promoted(case):
+    sample, _, reply, calls, handler, run, _ = case
+    def changed(req):
+        if req.method=="GET":
+            other=deepcopy(reply)
+            other["output"][0]["content"][0]["text"] = '{"pasaje": "ninguno"}'
+            return httpx.Response(200,json=other)
+        return handler(req)
+    with pytest.raises(ValueError):run(changed)
+    assert calls==["POST"] and sample.store().read(*sample.params).state=="unconfirmed"
+
+
+def test_unreadable_body_keeps_http_receipt(case):
+    sample, _, _, _, _, run, events = case
+    def handler(req):
+        return httpx.Response(200, content=b"{", headers={"Content-Type":"application/json"})
+    with pytest.raises((ValueError, openai.APIError)):run(handler)
+    assert events()["headers"]["http_status"] == 200 and events()["body"]["format"] == "unreadable"
+    assert run(handler).state=="unconfirmed" and sample.store().read(*sample.params).response_id is None
+
+
+def test_missing_migration_rolls_back_reservation(case, tmp_path):
+    sample, _, _, calls, _, run, _ = case
+    with sqlite3.connect(tmp_path/"review.db") as db:
+        db.execute("DROP TABLE e3_passage_selector_receipts")
+    with pytest.raises(sqlite3.DatabaseError):run()
+    assert not calls and sample.store().read(*sample.params).state=="available"
+
+
+def test_lost_dispatch_commit_ack(case):
+    sample, binding, _, calls, handler, run, events = case
+    with pytest.raises(OSError, match="Lost commit ACK"):
+        sample.store(True).select_passage(*sample.params, binding=binding, credential=Credential(),
+                                         transport_factory=lambda:httpx.MockTransport(handler))
+    assert set(events())=={"dispatch"} and run().state=="unconfirmed" and not calls
+
+
+def test_body_committed_but_ack_lost(case, monkeypatch):
+    sample, _, _, calls, handler, run, events = case
+    from contextlib import contextmanager
+    store = sample.store()
+    original_factory = store._starts._transaction
+    count = 0
+    @contextmanager
+    def lose_third_ack():
+        nonlocal count
+        count += 1
+        with original_factory() as cur:
+            yield cur
+        if count == 3:
+            raise OSError("Unobserved body commit")
+    monkeypatch.setattr(store._starts, "_transaction", lose_third_ack)
+    with pytest.raises(openai.APIConnectionError):
+        store.select_passage(*sample.params, binding=case[1], credential=Credential(),
+                             transport_factory=lambda:httpx.MockTransport(handler))
+    assert calls == ["POST"] and set(events())=={"dispatch","headers","body"}
+    assert run().state == "recorded" and calls == ["POST","GET"]
+
+
+def test_different_deployment_binding_on_redelivery(case):
+    _, binding, _, calls, _, run, _ = case
+    run()
+    with pytest.raises(ValueError,match="original reservation"):
+        run(pin=replace(binding, definition_sha256="b"*64))
+    assert calls == ["POST","GET"]
+
+
+def test_incidental_get_metadata_can_differ(case):
+    _, _, reply, calls, handler, run, _ = case
+    def changed(req):
+        if req.method=="GET":
+            other=deepcopy(reply)
+            other["output"][0]["id"]="a_different_message_id"
+            return httpx.Response(200,json=other)
+        return handler(req)
+    assert run(changed).state=="recorded" and calls==["POST"]

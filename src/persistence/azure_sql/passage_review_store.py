@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import json
 from uuid import UUID, uuid5
 
+from src.agents import passage_selector as selector
 from src.agents.catalog import AgentKey
 from src.persistence.azure_sql.first_start_store import AzureSqlFirstStartStore, _decode, _outcome_for_alert
 from src.runtime.execution_affinity import require_identifier
@@ -56,6 +57,7 @@ class AzureSqlPassageReviewStore:
         self._starts = AzureSqlFirstStartStore(
             connection_factory=connection_factory, execution_affinity=execution_affinity,
         )
+        self._deployment = deployment
         self._scope = execution_affinity
         if (deployment.fingerprint != execution_affinity.foundry_sha256
                 or procedures.fingerprint != execution_affinity.procedures_sha256):
@@ -118,7 +120,7 @@ class AzureSqlPassageReviewStore:
             binding = dict(installation=self._scope.installation_id, execution=execution_id, attempt=str(attempt),
                            request=request_id, digest=plan.fingerprint)
             state = self._restore(cursor, plan, binding, manifest)
-            yield cursor, binding, manifest, state
+            yield cursor, binding, manifest, state, admitted.alert
 
     @staticmethod
     def _restore(cursor, plan, binding, manifest):
@@ -156,11 +158,11 @@ class AzureSqlPassageReviewStore:
                                      manifest=manifest, response=response, result=result))
 
     def read(self, execution_id, documentary_response):
-        with self._context(execution_id, documentary_response) as (_, _, _, state):
+        with self._context(execution_id, documentary_response) as (_, _, _, state, _):
             return state
 
     def reserve(self, execution_id, documentary_response):
-        with self._context(execution_id, documentary_response) as (cursor, binding, manifest, state):
+        with self._context(execution_id, documentary_response) as (cursor, binding, manifest, state, _):
             if state.state != "available":
                 return state
             self._append(cursor, binding, 1, manifest=manifest)
@@ -169,7 +171,7 @@ class AzureSqlPassageReviewStore:
     def bind_response(self, execution_id, documentary_response, *, request_id, response_id):
         """The caller has matched this provider receipt to the original request."""
         require_identifier(response_id, "selection response")
-        with self._context(execution_id, documentary_response) as (cursor, binding, _, state):
+        with self._context(execution_id, documentary_response) as (cursor, binding, _, state, _):
             if request_id != state.plan.request_id or response_id == state.plan.documentary_response_id:
                 raise ValueError("Wrong selection identity.")
             if state.response_id == response_id:
@@ -180,7 +182,7 @@ class AzureSqlPassageReviewStore:
             return ReviewState("received", state.plan, response_id)
 
     def finish(self, execution_id, documentary_response, *, request_id, response_id, selection_json):
-        with self._context(execution_id, documentary_response) as (cursor, binding, _, state):
+        with self._context(execution_id, documentary_response) as (cursor, binding, _, state, _):
             if (state.state not in ("received", "recorded") or request_id != state.plan.request_id
                     or response_id != state.response_id):
                 raise ValueError("A matching, committed response ID is required.")
@@ -192,3 +194,69 @@ class AzureSqlPassageReviewStore:
                 return state
             self._append(cursor, binding, 3, result=_encode(dict(card=card, selection_json=selection_json)))
             return ReviewState("recorded", state.plan, response_id, card)
+
+    @staticmethod
+    def _record_selector(cursor, request, event, payload):
+        cursor.execute("""INSERT INTO dbo.e3_passage_selector_receipts
+            (request_id,reservation_stage,event,payload_json) VALUES (%(request)s,1,%(event)s,%(payload)s)""",
+            {"request": request, "event": event, "payload": _encode(payload)})
+
+    def select_passage(self, execution_id, documentary_response, *, binding, credential, transport_factory=None):
+        """Use a verified selector profile to obtain a review-only card. An uncertain request is never resent."""
+        endpoint = self._deployment.project_endpoint
+        reference = {"type": "agent_reference", "name": self._triage.name, "version": binding.version}
+        dispatch = dict(metadata=binding.metadata(), agent=reference, project=endpoint)
+        request_id = binding.request_id
+        with self._context(execution_id, documentary_response) as (cursor, scope, manifest, state, alert):
+            if (request_id, binding.map_sha256) != (state.plan.request_id, state.plan.fingerprint):
+                raise ValueError("Wrong selector reservation.")
+            if state.state == "no_options":
+                return state
+            body = binding.body(state.plan, alert)
+            fresh = state.state == "available"
+            if fresh:
+                self._append(cursor, scope, 1, manifest=manifest)
+                self._record_selector(cursor, request_id, "dispatch", dispatch)
+            else:
+                cursor.execute("""SELECT event,payload_json FROM dbo.e3_passage_selector_receipts WITH (HOLDLOCK)
+                    WHERE request_id=%(request)s""", {"request": request_id})
+                entries = {event: _decode(payload) for event, payload in cursor.fetchall()}
+                if not entries:
+                    return state  # A reservation or card predating the transport journal.
+                if entries.get("dispatch") != dispatch:
+                    raise ValueError("The selector profile differs from its original reservation.")
+                if state.state == "recorded":
+                    return state
+
+        def record(event, payload):
+            with self._starts._transaction() as cur:
+                self._record_selector(cur, request_id, event, payload)
+
+        def transport():
+            return transport_factory() if transport_factory else None
+
+        if fresh:
+            native = selector.observe_post(endpoint, credential, reference, binding, body, record, transport())
+            # Reopen the committed journal. The same resume path handles lost acknowledgments.
+            with self._starts._transaction() as cur:
+                cur.execute("""SELECT payload_json FROM dbo.e3_passage_selector_receipts WITH (HOLDLOCK)
+                    WHERE request_id=%(request)s AND event='body'""", {"request": request_id})
+                row = cur.fetchone()
+            if row is None:
+                raise RuntimeError("Missing committed selector response receipt.")
+            receipt = _decode(row[0])
+            selector.selection(native.model_dump(mode="json", exclude_unset=True), reference, binding, state.plan, receipt)
+        else:
+            receipt = entries.get("body") or {}
+
+        rid = receipt.get("response_id")
+        if not (rid and rid != state.plan.documentary_response_id and receipt.get("http_status") == 200
+                and receipt.get("agent_match") and receipt.get("metadata_match") and receipt.get("has_error") is False
+                and receipt.get("native_status") == "completed" and receipt.get("mcp_calls") == 0):
+            if fresh:
+                raise ValueError("Selector receipt is not attributable.")
+            return state
+        native = selector.retrieve(endpoint, credential, reference, rid, transport())
+        text = selector.selection(native.model_dump(mode="json", exclude_unset=True), reference, binding, state.plan, receipt)
+        self.bind_response(execution_id, documentary_response, request_id=request_id, response_id=rid)
+        return self.finish(execution_id, documentary_response, request_id=request_id, response_id=rid, selection_json=text)
