@@ -10,6 +10,8 @@ from dataclasses import dataclass
 import json
 from uuid import UUID, uuid5
 
+from agent_framework import AgentResponse, ChatResponse
+
 from src.agents import passage_selector as selector
 from src.agents.catalog import AgentKey
 from src.persistence.azure_sql.first_start_store import AzureSqlFirstStartStore, _decode, _outcome_for_alert
@@ -68,39 +70,69 @@ class AzureSqlPassageReviewStore:
         if self._policy is None or self._policy.knowledge is None:
             raise ValueError("A reviewed passage catalog is required.")
 
-    def _document(self, cursor, execution_id, response):
+    def _documentary_attempt(self, cursor, execution_id):
         cursor.execute(_EVENTS, {"execution": execution_id})
         rows = cursor.fetchall()
         phases = {r[4]: tuple(r) for r in rows}
         if len(rows) != 2 or set(phases) != {"respuesta", "salida_agente"}:
             raise ValueError("Missing or ambiguous documentary attempt.")
         reply, final = phases["respuesta"], phases["salida_agente"]
-        reference = dict(type="agent_reference", name=self._triage.name, version=self._triage.version)
-        native = response.raw_representation.raw_representation.model_dump(
-            mode="json", include={"id", "agent_reference"}, exclude_unset=True,
-        )
         attempt, name, version, client, _, response_id, status, _, error = reply
         final_id, final_status, consumer, final_error = final[5:]
         if (final[:4] != (attempt, name, version, client)
                 or (name, version) != (self._triage.name, self._triage.version)
                 or status != "completed" or error is not None or final_error is not None
                 or final_id not in (None, response_id) or final_status not in (None, status)
-                or consumer != "validado_por_consumidor"
-                or native.get("agent_reference") != reference or native.get("id") != response_id):
+                or consumer != "validado_por_consumidor"):
             raise ValueError("Documentary response differs from the verified journal.")
         return UUID(str(attempt)), require_identifier(response_id, "documentary response")
+
+    def _admitted_outcome(self, cursor, execution_id):
+        admitted, owner, raw = self._starts._admitted(cursor, execution_id)
+        if not owner or not raw:
+            raise ValueError("A durable triage outcome is required.")
+        outcome = _outcome_for_alert(_decode(raw), admitted.alert)
+        if outcome["kind"] != "initial_triage":
+            raise ValueError("Unexpected outcome kind.")
+        return admitted, outcome
+
+    def _documentary_reference(self):
+        return dict(type="agent_reference", name=self._triage.name, version=self._triage.version)
+
+    def documentary_response(self, execution_id, credential):
+        with self._starts._transaction() as cursor:
+            self._admitted_outcome(cursor, execution_id)
+            _, rid = self._documentary_attempt(cursor, execution_id)
+        reference = self._documentary_reference()
+        native = selector.retrieve(self._deployment.project_endpoint, credential, reference, rid, None)
+        if native.id != rid or native.status != "completed" or native.error is not None:
+            raise ValueError("Original documentary response is unavailable.")
+        return AgentResponse(response_id=rid, raw_representation=ChatResponse(response_id=rid, raw_representation=native))
+
+    def inspect_selection(self, execution_id, response):
+        with self._context(execution_id, response) as (_, _, _, state, alert):
+            plan = state.plan
+            return dict(state=state.state, options=len(plan.options), installation_id=self._scope.installation_id,
+                        affinity_sha256=self._scope.fingerprint, agent_name=self._triage.name,
+                        documentary_version=self._triage.version, request=dict(execution_id=execution_id,
+                        request_id=plan.request_id, map_sha256=plan.fingerprint,
+                        input_sha256=selector.digest(selector.request_body(plan, alert))))
+
+    def verify_selector_profile(self, task):
+        if (task.installation_id != self._scope.installation_id or task.affinity_sha256 != self._scope.fingerprint
+                or task.agent_name != self._triage.name or task.documentary_version != self._triage.version):
+            raise ValueError("Selector profile differs from the configured worker.")
 
     @contextmanager
     def _context(self, execution_id, response):
         with self._starts._transaction() as cursor:
-            # Lock the admitted execution in the same order as the first-start store.
-            admitted, owner, raw = self._starts._admitted(cursor, execution_id)
-            if not owner or not raw:
-                raise ValueError("A durable triage outcome is required.")
-            outcome = _outcome_for_alert(_decode(raw), admitted.alert)
-            if outcome["kind"] != "initial_triage":
-                raise ValueError("Unexpected outcome kind.")
-            attempt, document_id = self._document(cursor, execution_id, response)
+            admitted, outcome = self._admitted_outcome(cursor, execution_id)
+            attempt, document_id = self._documentary_attempt(cursor, execution_id)
+            native = response.raw_representation.raw_representation.model_dump(
+                mode="json", include={"id", "agent_reference"}, exclude_unset=True,
+            )
+            if native.get("agent_reference") != self._documentary_reference() or native.get("id") != document_id:
+                raise ValueError("Documentary response differs from the verified journal.")
             assessment = InitialTriageAssessment.model_validate(outcome["request"])
             review_request = assessment.documentary_review_request
             purpose = review_request.purpose if review_request else "passage_review_v1"
