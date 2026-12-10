@@ -7,6 +7,7 @@ from functools import partial
 import json
 import os
 
+from azure.identity import ManagedIdentityCredential as SyncManagedIdentityCredential
 from azure.identity.aio import ManagedIdentityCredential
 
 from src.agents.catalog import AgentKey
@@ -14,6 +15,7 @@ from src.agents.knowledge_recovery import RecoveryGraphAgents
 from src.agents.production_communication_runner import build_foundry_production_agents
 from src.agents.production_settings import build_foundry_production_settings
 from src.config.foundry_deployment import build_foundry_deployment_configuration
+from src.config.passage_selector_task import PROFILE_HASH_KEY, PassageSelectorTask
 from src.config.knowledge_recovery_release import KnowledgeRecoveryBinding
 from src.config.procedure_configuration import build_procedure_configuration
 from src.config.release_identity import build_execution_affinity
@@ -46,6 +48,24 @@ class AlertWorker:
     recovery_workflow_factory: Callable | None = None
 
     recovery_binding: KnowledgeRecoveryBinding | None = None
+
+    passage_credential_factory: Callable | None = None
+
+    def review_passage(self, execution_id, *, task=None):
+        require_identifier(execution_id, "execution_id")
+        if self.passage_reviews is None or self.passage_credential_factory is None:
+            raise ValueError("The installation has no passage review policy.")
+        if task is not None:
+            if task.execution_id != execution_id:
+                raise ValueError("Selector task is for another execution.")
+            self.passage_reviews.verify_selector_profile(task)
+        with self.passage_credential_factory() as credential:
+            source = self.passage_reviews.documentary_response(execution_id, credential)
+            if task is None:
+                return self.passage_reviews.inspect_selection(execution_id, source)
+            review = self.passage_reviews.select_passage(execution_id, source, binding=task.binding, credential=credential)
+        return dict(state=review.state, execution_id=execution_id, request_id=review.plan.request_id,
+                    map_sha256=review.plan.fingerprint, selection_response_id=review.response_id, card=review.card)
 
     def inspect_bound_recovery(self):
         binding = self.recovery_binding
@@ -184,6 +204,7 @@ def build_alert_worker(environment, *, recovery_binding: KnowledgeRecoveryBindin
                                evidence_policy=evidence_policy),
                        AzureSqlCheckpointStorage(connection_factory=connect, allowed_checkpoint_types=sorted(first_start_checkpoint_types())),
                        conversation, passage_reviews=reviews,
+                       passage_credential_factory=partial(SyncManagedIdentityCredential, client_id=foundry.managed_identity_client_id),
                        knowledge_recoveries=recoveries, recovery_agent_factory=recovery_factory, recovery_binding=recovery_binding,
                        recovery_workflow_factory=partial(build_initial_triage_workflow, agents=agents, affinity=recovery_scope,
                            execution_store=None, evidence_policy=evidence_policy) if recovery_binding is not None else None)
@@ -196,16 +217,26 @@ def main(argv=None):
     mode.add_argument("--once", action="store_true", help="Process at most one queued or pending alert")
     mode.add_argument("--execution-id", help="Process this exact admitted or pending inbox ID")
     mode.add_argument("--inspect-recovery-binding", metavar="FILE", help="Verify one release pairing and read the checkpoint")
+    mode.add_argument("--inspect-passage", metavar="EXECUTION_ID", help="Read the documentary map and selector input digest")
+    mode.add_argument("--select-passage", metavar="FILE", help="Run the hash-pinned review-only selector task")
     parser.add_argument("--binding-sha256", help="Expected SHA-256 from the installation manifest")
     args = parser.parse_args(argv)
-    if bool(args.inspect_recovery_binding) != bool(args.binding_sha256):
-        parser.error("--inspect-recovery-binding and --binding-sha256 must be used together")
+    if bool(args.inspect_recovery_binding or args.select_passage) != bool(args.binding_sha256):
+        parser.error("--binding-sha256 is required only with a recovery or selector binding file")
     if args.inspect_recovery_binding:
         binding = KnowledgeRecoveryBinding.load(args.inspect_recovery_binding, args.binding_sha256)
         worker = build_alert_worker(os.environ, recovery_binding=binding)
         print(json.dumps(worker.inspect_bound_recovery(), sort_keys=True))
         return 0
+    if args.select_passage:
+        task = PassageSelectorTask.load(args.select_passage, args.binding_sha256, os.environ.get(PROFILE_HASH_KEY))
+        result = build_alert_worker(os.environ).review_passage(task.execution_id, task=task)
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result["state"] in {"recorded", "no_options"} else 2
     worker = build_alert_worker(os.environ)
+    if args.inspect_passage:
+        print(json.dumps(worker.review_passage(args.inspect_passage), sort_keys=True))
+        return 0
     if args.check_config:
         worker.workflow_factory()
         result = {"state":"configured"}
