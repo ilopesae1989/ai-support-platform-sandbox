@@ -1,4 +1,4 @@
-"""Read-only selection over uncited Triage passages. No invocation or routing."""
+"""Documentary selection for human review. No invocation or routing."""
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
@@ -57,7 +57,7 @@ def _options(rows, policy):
     return tuple(options)
 
 
-def _uncited_message(native, *, explicit_annotations=False):
+def _original_message(native, *, explicit_annotations, uncited):
     messages = [item for item in native.output if item.type == "message"]
     if len(messages) != 1:
         raise ValueError("Expected one original assistant message.")
@@ -69,9 +69,67 @@ def _uncited_message(native, *, explicit_annotations=False):
     if block.type != "output_text" or annotations or (explicit_annotations and annotations != []):
         raise ValueError("Expected an unannotated Triage text.")
     proposal = json.loads(block.text, object_pairs_hook=_unique_keys)
-    if not isinstance(proposal, dict) or proposal.get("source_documents") != []:
+    if not isinstance(proposal, dict) or (uncited and proposal.get("source_documents") != []):
         raise ValueError("Expected explicitly empty Triage citations.")
     return AlertTriageResult.model_validate(proposal, strict=True), block.text
+
+
+def _uncited_message(native, *, explicit_annotations=False):
+    return _original_message(native, explicit_annotations=explicit_annotations, uncited=True)
+
+
+def is_rejected_proposal(triage, decision):
+    return (getattr(decision, "reason", None) == "unresolved_citation"
+            and decision.catalog_step is None and triage.recommended_next_step == "knowledge_review"
+            and not triage.execution_eligible and not triage.source_documents
+            and triage.procedure_found and triage.procedure is not None
+            and triage.procedure_match == triage.knowledge_coverage == "partial"
+            and triage.criticality_source == triage.corporate_criticality == "unknown"
+            and not triage.escalation.required)
+
+
+def _catalog_proposal(response, policy, rows):
+    """First build the unique option independently. Never use a document ID to select a row."""
+    if not policy.catalog_reference_review or not rows:
+        raise ValueError("No catalog reference review.")
+    native = response.raw_representation.raw_representation
+    if not getattr(native, "agent_reference", None):
+        raise ValueError("Expected agent-bound documentary items.")
+    options = _options(rows, policy)
+    if len(options) != 1:
+        raise ValueError("Expected one independently verified catalog option.")
+    doc = options[0].document
+    proposal, text = _original_message(native, explicit_annotations=True, uncited=False)
+    ref = doc.document_id
+    if (proposal.recommended_next_step != "procedure_execution" or proposal.escalation.required
+            or proposal.source_documents != [ref] or not ref.strip() or ref != ref.strip()
+            or any(ref in (row.item_id, row.uid) for row in rows)
+            or sum(d.document_id == ref for d in policy.knowledge.documents) != 1):
+        raise ValueError("Expected one unambiguous catalog-only reference.")
+    step, proc = doc.catalog_step, proposal.procedure
+    if (not doc.version.strip() or not step.step_id.strip() or proc is None
+            or (proc.id, proc.name, proc.version) != (step.procedure_id, step.procedure_name, step.procedure_version)):
+        raise ValueError("Procedure identity differs from the reviewed step.")
+    retrieval, = (item for item in native.output if item.type == "mcp_call")
+    receipt = ManualPassageReviewRequest(
+        purpose=policy.catalog_reference_review, response_id=response.response_id,
+        message_sha256=_hash(text), retrieval_sha256=_hash(retrieval.output),
+        catalog_policy_sha256=canonical_digest(policy.model_dump(mode="json")),
+    )
+    return proposal, options, receipt
+
+
+def catalog_review_request(proposal, triage, decision, response, policy, alert):
+    """Only the live assessment may issue this receipt. Replays can only check it."""
+    if not policy or not policy.catalog_reference_review or not is_rejected_proposal(triage, decision):
+        return None
+    try:
+        original, _, receipt = _catalog_proposal(response, policy, _retrieved(response, policy))
+        if original == proposal and verify_preparation(original, response, alert, policy) == (triage, decision):
+            return receipt
+    except (ValueError, KeyError, TypeError, RecursionError, AttributeError):
+        return None
+    return None
 
 
 def is_manual_abstention(triage):
@@ -128,7 +186,12 @@ class PassageReview:
         request = assessment.documentary_review_request
         if assessment.alert_id != alert.alert_id or assessment.source_severity != alert.source_severity:
             raise ValueError("Assessment does not match the admission.")
-        if request is not None:
+        catalog_review = request is not None and request.purpose == "catalog_reference_review_v1"
+        if catalog_review:
+            if (request.purpose != policy.catalog_reference_review
+                    or not is_rejected_proposal(assessment.triage, assessment.procedure_evidence)):
+                raise ValueError("Catalog review is outside the installation policy or assessment.")
+        elif request is not None:
             if policy.manual_passage_review != request.purpose or not is_manual_abstention(assessment.triage):
                 raise ValueError("Manual review is outside the installation policy or assessment.")
         elif (assessment.triage.recommended_next_step != "knowledge_review"
@@ -142,11 +205,16 @@ class PassageReview:
             raise ValueError("Unverifiable documentary response.")
         native = response.raw_representation.raw_representation
         retrieval, = (item for item in native.output if item.type == "mcp_call")
-        proposal, message = _uncited_message(native, explicit_annotations=request is not None)
-        options = _options(rows, policy)
-        if request is not None and (not is_manual_abstention(proposal) or not options
-                                    or request != _receipt(expected_response_id, message, retrieval)):
-            raise ValueError("Original message or retrieval differs from the host review request.")
+        if catalog_review:
+            proposal, options, expected = _catalog_proposal(response, policy, rows)
+            if expected != request:
+                raise ValueError("Catalog review differs from the host receipt.")
+        else:
+            proposal, message = _uncited_message(native, explicit_annotations=request is not None)
+            options = _options(rows, policy)
+            if request is not None and (not is_manual_abstention(proposal) or not options
+                                        or request != _receipt(expected_response_id, message, retrieval)):
+                raise ValueError("Original message or retrieval differs from the host review request.")
         reviewed, decision = verify_preparation(proposal, response, alert, policy)
         reviewed = reviewed.model_copy(update={"source_severity": alert.source_severity})
         if reviewed != assessment.triage or decision != assessment.procedure_evidence:

@@ -8,7 +8,10 @@ variable "base_evidence_json" {
   type     = string
   nullable = false
   validation {
-    condition     = try(!contains(keys(jsondecode(var.base_evidence_json)), "manual_passage_review"), false)
+    condition = try(alltrue([
+      for key in ["manual_passage_review", "catalog_reference_review"] :
+      !contains(keys(jsondecode(var.base_evidence_json)), key)
+    ]), false)
     error_message = "Supply the base evidence object. The installation selects the review policy separately."
   }
 }
@@ -24,14 +27,24 @@ variable "review_manual_abstentions" {
   default  = false
 }
 
-locals {
-  base_evidence = jsondecode(var.base_evidence_json)
-  base_manifest = jsondecode(var.base_manifest_json)
-  evidence_json = var.review_manual_abstentions ? jsonencode(merge(local.base_evidence, {
-    manual_passage_review = "manual_abstention_v1"
-  })) : var.base_evidence_json
+variable "review_catalog_references" {
+  description = "Permit a separate human review after a rejected catalog-only reference."
+  type        = bool
+  nullable    = false
+  default     = false
+}
 
-  manifest_json = var.review_manual_abstentions ? jsonencode(merge(local.base_manifest, {
+locals {
+  base_evidence  = jsondecode(var.base_evidence_json)
+  base_manifest  = jsondecode(var.base_manifest_json)
+  review_enabled = var.review_manual_abstentions || var.review_catalog_references
+  evidence_json = local.review_enabled ? jsonencode(merge(
+    local.base_evidence,
+    var.review_manual_abstentions ? { manual_passage_review = "manual_abstention_v1" } : {},
+    var.review_catalog_references ? { catalog_reference_review = "catalog_reference_review_v1" } : {}
+  )) : var.base_evidence_json
+
+  manifest_json = local.review_enabled ? jsonencode(merge(local.base_manifest, {
     files = merge(local.base_manifest.files, {
       evidence = merge(local.base_manifest.files.evidence, { sha256 = sha256(local.evidence_json) })
     })
@@ -50,7 +63,7 @@ output "profile" {
     error_message = "The base procedure manifest must identify the supplied evidence bytes."
   }
   precondition {
-    condition     = !var.review_manual_abstentions || try(anytrue([for doc in local.base_evidence.knowledge.documents : try(doc.version != null && doc.version != "" && doc.catalog_step != null, false)]), false)
+    condition     = !local.review_enabled || try(anytrue([for doc in local.base_evidence.knowledge.documents : try(doc.version != null && doc.version != "" && doc.catalog_step != null, false)]), false)
     error_message = "Manual documentary review needs a versioned catalog step."
   }
 }
