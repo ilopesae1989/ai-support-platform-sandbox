@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import re
 from time import monotonic
+from uuid import UUID
 
 import httpx
 from azure.ai.projects import AIProjectClient
@@ -58,9 +59,8 @@ def _id(value):
     return value if isinstance(value, str) and re.fullmatch(r"resp_[A-Za-z0-9_-]{1,120}", value) else None
 
 
-def _request_header(headers, key):
-    value = headers.get(key)
-    if value and re.fullmatch(r"(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})", value):
+def _request_identifier(value):
+    if isinstance(value, str) and re.fullmatch(r"(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})", value):
         return value
     return None
 
@@ -88,6 +88,51 @@ def output_fingerprint(items, rid, reference):
         return None
 
 
+_ERROR_CODES = frozenset("""
+invalid_request_error invalid_request invalid_payload invalid_value invalid_type invalid_parameter invalid_argument
+unsupported_parameter unsupported_value invalid_json invalid_json_schema invalid_schema invalid_response_format
+invalid_metadata missing_required_parameter missing_required_argument unknown_parameter unsupported_operation
+model_not_found invalid_model model_error unsupported_model model_not_supported deploymentnotfound badrequest
+bad_request badrequesterror invalidrequest invalidargument invalidparameter invalidrequesterror operationnotsupported
+modelnotsupported content_filter content_policy_violation responsibleaipolicyviolation rate_limit_exceeded
+tool_user_error tool_server_error server_error invalid_tool_choice tool_choice_not_allowed
+context_length_exceeded string_too_long max_tokens_exceeded tokens_limit_reached
+authentication_error permission_error error agent_error endpoint_error user_error usererror
+""".split())
+_ERROR_PARAMS = frozenset("""
+input input[0] input[0].content text text.format text.format.type text.format.json_schema
+text.format.schema text.format.schema.properties.pasaje text.format.strict text.format.name
+response_format json_schema tool_choice tools tools[0] store metadata metadata.map_sha256
+metadata.request_id metadata.input_sha256 metadata.definition_sha256 max_output_tokens max_tokens
+model agent agent_reference x-agent-version-override version api-version instructions
+parallel_tool_calls reasoning reasoning.effort conversation previous_response_id
+""".split())
+
+
+def _category(value, allowed):
+    if value is None or value == "":
+        return None
+    if isinstance(value, str) and len(value) <= 90 and value.isascii() and value.lower() in allowed:
+        return value.lower()
+    return "other"
+
+
+def _error_diagnostic(error):
+    """Bounded, observational fields only. Never copy provider prose or infer a parameter from it."""
+    inner = error.get("innererror") or error.get("inner_error")
+    request_id = _request_identifier(error.get("request_id"))
+    uid = UUID(request_id) if request_id else None
+    return {
+        "schema_version": "selector-error-v1",
+        "code": _category(error.get("code"), _ERROR_CODES),
+        "type": _category(error.get("type"), _ERROR_CODES),
+        "param": _category(error.get("param"), _ERROR_PARAMS),
+        "target": _category(error.get("target"), _ERROR_PARAMS),
+        "inner": _category(inner.get("code"), _ERROR_CODES) if isinstance(inner, dict) else None,
+        "request_id": str(uid) if uid and uid.int else None,
+    }
+
+
 def body_receipt(response, reference, metadata):
     raw = response.content
     data = None
@@ -106,16 +151,19 @@ def body_receipt(response, reference, metadata):
     code = service.get("code") if isinstance(service, dict) else None
     native_status = data.get("status")
     tags = data.get("metadata")
-    return {"format": "json", "http_status": response.status_code, "response_id": _id(data.get("id")),
-            "native_status": native_status if native_status in ("completed", "incomplete", "failed", "cancelled") else None,
-            "output_sha256": output_hash, "has_error": service is not None,
-            "agent_match": data.get("agent_reference") == reference,
-            "metadata_match": isinstance(tags, dict) and all(tags.get(k) == v for k, v in metadata.items()),
-            "input_tokens": _tokens(usage, "input_tokens"), "output_tokens": _tokens(usage, "output_tokens"),
-            "mcp_calls": sum(x["type"] == "mcp_call" for x in output) if isinstance(output, list)
-                         and all(isinstance(x, dict) and isinstance(x.get("type"), str) for x in output) else None,
-            "service_code": code if code in ("invalid_request_error", "rate_limit_exceeded", "tool_user_error",
-                                             "tool_server_error", "server_error") else ("other" if code else None)}
+    receipt = {"format": "json", "http_status": response.status_code, "response_id": _id(data.get("id")),
+               "native_status": native_status if native_status in ("completed", "incomplete", "failed", "cancelled") else None,
+               "output_sha256": output_hash, "has_error": service is not None,
+               "agent_match": data.get("agent_reference") == reference,
+               "metadata_match": isinstance(tags, dict) and all(tags.get(k) == v for k, v in metadata.items()),
+               "input_tokens": _tokens(usage, "input_tokens"), "output_tokens": _tokens(usage, "output_tokens"),
+               "mcp_calls": sum(x["type"] == "mcp_call" for x in output) if isinstance(output, list)
+                            and all(isinstance(x, dict) and isinstance(x.get("type"), str) for x in output) else None,
+               "service_code": code if code in ("invalid_request_error", "rate_limit_exceeded", "tool_user_error",
+                                                "tool_server_error", "server_error") else ("other" if code else None)}
+    if isinstance(service, dict):
+        receipt["error_diagnostic"] = _error_diagnostic(service)
+    return receipt
 
 
 def observe_post(endpoint, credential, reference, binding, body, record, transport):
@@ -140,7 +188,7 @@ def observe_post(endpoint, credential, reference, binding, body, record, transpo
     def received(response):
         nonlocal got_headers
         record("headers", {"http_status": response.status_code, "elapsed_ms": round((monotonic()-start)*1000),
-                           **{key: _request_header(response.headers, key) for key in ("x-request-id", "apim-request-id", "x-ms-request-id")}})
+                           **{key: _request_identifier(response.headers.get(key)) for key in ("x-request-id", "apim-request-id", "x-ms-request-id")}})
         got_headers = True
         try:
             response.read()
