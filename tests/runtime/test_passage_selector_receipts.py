@@ -68,6 +68,7 @@ def test_success_and_redelivery(case, pick):
     facts = events()
     assert set(facts) == {"dispatch","headers","body"}
     assert facts["headers"]["x-request-id"] == "b"*32 and facts["body"]["input_tokens"] == 103
+    assert "error_diagnostic" not in facts["body"]
     assert facts["body"]["output_tokens"] == 13 and facts["body"]["mcp_calls"] == 0
     assert all(v not in json.dumps(facts) for v in ("never-persist", '{"pasaje"', '"opciones"', 'msg_1'))
     assert sample.query("SELECT outcome_json FROM incident_workflow_starts WHERE execution_id='wf-1'") == [(sample.outcome,)]
@@ -226,3 +227,109 @@ def test_incidental_get_metadata_can_differ(case):
             return httpx.Response(200,json=other)
         return handler(req)
     assert run(changed).state=="recorded" and calls==["POST"]
+
+
+@pytest.mark.parametrize("code,param", [
+    ("unsupported_parameter", "text.format"),
+    ("invalid_value", "tool_choice"),
+    ("invalid_metadata", "metadata"),
+])
+def test_selector_rejection_is_distinguishable_without_replay(case, code, param, record_property):
+    sample, binding, _, _, _, run, events = case
+    calls = []
+
+    def reject(request):
+        calls.append(request.method)
+        payload = json.loads(request.content)
+        assert payload.pop("metadata") == binding.metadata() and payload.pop("store") is True
+        assert selector.digest(payload) == binding.input_sha256
+        assert payload["text"]["format"]["strict"] is True and payload["tool_choice"] == "none"
+        return httpx.Response(400, json={"error": {
+            "code": code, "type": "invalid_request_error", "param": param, "message": "private-message",
+            "details": [{"value": "private-value"}]}}, headers={"authorization": "private-token"})
+
+    with pytest.raises(openai.BadRequestError):
+        run(reject)
+    facts = events()
+    assert set(facts) == {"dispatch", "headers", "body"} and calls == ["POST"]
+    assert "private-" not in json.dumps(facts)
+    body = facts["body"]
+    assert body["service_code"] == "other" and body["has_error"] is True
+    assert body["http_status"] == facts["headers"]["http_status"] == 400
+    assert all(body[k] is None for k in ("response_id", "input_tokens", "output_tokens", "mcp_calls"))
+    expected = {"schema_version": "selector-error-v1", "code": code, "type": "invalid_request_error",
+                "param": param, "target": None, "inner": None, "request_id": None}
+    assert body["error_diagnostic"] == expected
+    again = run(reject)
+    assert again.state == "unconfirmed" and again.card is None and again.response_id is None
+    assert calls == ["POST"] and facts == events()
+    assert sample.query("SELECT stage FROM e3_passage_review_events") == [(1,)]
+    assert sample.query("SELECT outcome_json FROM incident_workflow_starts WHERE execution_id='wf-1'") == [(sample.outcome,)]
+    legacy = {k: v for k, v in body.items() if k not in ("elapsed_ms", "error_diagnostic")}
+    record_property("selector_rejection", json.dumps({
+        "diagnostic": body["error_diagnostic"], "legacy_sha256": selector.digest(legacy),
+        "status": body["http_status"], "posts": calls.count("POST"), "gets": calls.count("GET"),
+        "redelivery_posts": calls.count("POST") - 1, "card": again.card, "state": again.state,
+        "input_tokens": body["input_tokens"], "output_tokens": body["output_tokens"], "mcp": body["mcp_calls"],
+        "header_ms": facts["headers"]["elapsed_ms"], "body_ms": body["elapsed_ms"]}))
+
+
+@pytest.mark.parametrize("key", ["innererror", "inner_error"])
+def test_selector_error_does_not_infer_param_from_target_or_message(key):
+    service = {"code": "BadRequest", "target": "text.format.schema", "message": "tool_choice",
+               "request_id": "ABCDEF0123456789ABCDEF0123456789",
+               key: {"code": "InvalidArgument", "message": "metadata"}}
+    body = selector.body_receipt(httpx.Response(400, json={"error": service}), {}, {})
+    assert body["error_diagnostic"] == {
+        "schema_version": "selector-error-v1", "code": "badrequest", "type": None,
+        "param": None, "target": "text.format.schema", "inner": "invalidargument",
+        "request_id": "abcdef01-2345-6789-abcd-ef0123456789"}
+
+
+@pytest.mark.parametrize("value", ["new-secret", "too-long" * 10000, "text.format\n", "toοl_choice",
+                                   {"code": "secret"}, ["input"], 42, False, "0" * 32],
+                         ids=["unknown", "long", "newline", "lookalike", "object", "list", "int", "bool", "zero"])
+def test_selector_error_only_persists_bounded_categories(value):
+    service = dict.fromkeys(("code", "type", "param", "target", "request_id"), value)
+    service["innererror"] = {"code": value}
+    receipt = selector.body_receipt(httpx.Response(400, json={"error": service}), {}, {})
+    assert receipt["error_diagnostic"] == {
+        "schema_version": "selector-error-v1", "code": "other", "type": "other", "param": "other",
+        "target": "other", "inner": "other", "request_id": None}
+
+
+@pytest.mark.parametrize("service", [None, "secret", True, ["secret"]])
+def test_selector_other_shapes_do_not_copy_unstructured_errors(service):
+    receipt = selector.body_receipt(httpx.Response(400, json={"error": service}), {}, {})
+    assert "error_diagnostic" not in receipt and "secret" not in json.dumps(receipt)
+    assert receipt["has_error"] is (service is not None)
+
+
+def test_selector_existing_rejection_never_backfilled_or_dispatched(case, monkeypatch):
+    sample, _, _, calls, _, run, events = case
+    original = selector.body_receipt
+
+    def legacy(*args):
+        receipt = original(*args)
+        receipt.pop("error_diagnostic", None)
+        return receipt
+
+    with monkeypatch.context() as context:
+        context.setattr(selector, "body_receipt", legacy)
+        with pytest.raises(openai.BadRequestError):
+            run(lambda req: httpx.Response(400, json={"error": {"code": "invalid_metadata"}}))
+    before = events()
+    assert before["body"]["service_code"] == "other" and "error_diagnostic" not in before["body"]
+    assert run().state == "unconfirmed" and not calls and events() == before
+    assert sample.query("SELECT stage FROM e3_passage_review_events") == [(1,)]
+
+
+@pytest.mark.parametrize("error", [
+    {"message": "Invalid parameter text.format", "innererror": "diagnostic text"},
+    {"code": None, "param": "", "request_id": "not-a-uuid", "type": None, "inner_error": []},
+])
+def test_selector_unknown_cause_stays_unknown(error):
+    receipt = selector.body_receipt(httpx.Response(400, json={"error": error}), {}, {})
+    assert receipt["error_diagnostic"] == {
+        "schema_version": "selector-error-v1", "code": None, "type": None, "param": None,
+        "target": None, "inner": None, "request_id": None}
