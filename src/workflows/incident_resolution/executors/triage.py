@@ -7,7 +7,7 @@ from agent_framework import (
 )
 
 from ..knowledge_evidence import for_triage
-from ..passage_review import manual_review_request
+from ..passage_review import catalog_review_request, manual_review_request
 from src.communication.context import (
     build_safe_communication_context,
 )
@@ -78,6 +78,12 @@ class AlertTriageExecutor(Executor):
                                              context.alert.alert_id, self._knowledge_policy)
             context = context.model_copy(update={"knowledge": knowledge, "knowledge_evidence": decision})
             catalog_guidance = self._catalog_guidance(knowledge, decision, self._knowledge_policy)
+        if getattr(self._review_policy, "catalog_reference_review", None):
+            catalog_guidance += (
+                "\nMantén separados los identificadores. document_id identifica el documento del catálogo. "
+                "En source_documents copia únicamente documents[i].id de tu propia consulta de pasajes. "
+                "Si solo conoces el identificador de catálogo, incluye source_documents=[] y explica la carencia."
+            )
         prompt = self._build_prompt(context) + catalog_guidance
 
         evidence = None
@@ -109,9 +115,14 @@ class AlertTriageExecutor(Executor):
                     confidence=0,
                 )
             else:
-                result, evidence = self._assess_preparation(result, response, context.alert)
+                proposal = result
+                result, evidence = self._assess_preparation(proposal, response, context.alert)
                 if evidence is None:
                     review_request = manual_review_request(result, response, self._review_policy)
+                elif not getattr(context.knowledge_evidence, "uncited_catalog_match", None):
+                    review_request = catalog_review_request(
+                        proposal, result, evidence, response, self._review_policy, context.alert,
+                    )
 
         review_match = None
         if (self._knowledge_policy is not None and result.recommended_next_step == "knowledge_review"

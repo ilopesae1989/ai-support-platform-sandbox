@@ -11,7 +11,7 @@ from src.workflows.incident_resolution.executors.knowledge import KnowledgeExecu
 from src.workflows.incident_resolution.executors.triage import AlertTriageExecutor
 from .triage_evidence import ManualPassageReviewRequest, ProcedureEvidenceDecision, verify_preparation
 from .knowledge_evidence import UncitedCatalogMatch
-from .passage_review import PassageReview, is_manual_abstention
+from .passage_review import PassageReview, is_manual_abstention, is_rejected_proposal
 from src.workflows.incident_resolution.models import (
     ClassifiedAlertContext, KnowledgeEnrichedAlertContext, TriagedAlertContext,
 )
@@ -43,10 +43,14 @@ class InitialTriageAssessment(BaseModel):
     def check_source_fields(self):
         if self.triage.source_severity != self.source_severity:
             raise ValueError("Stored source severities disagree.")
-        if self.documentary_review_request and (
-            self.triage_error or self.procedure_evidence or self.uncited_catalog_match or not is_manual_abstention(self.triage)
-        ):
-            raise ValueError("Documentary review requires a valid manual abstention.")
+        if self.documentary_review_request:
+            if self.triage_error or self.uncited_catalog_match:
+                raise ValueError("Incompatible evidence for documentary review.")
+            if self.documentary_review_request.purpose == "catalog_reference_review_v1":
+                if not is_rejected_proposal(self.triage, self.procedure_evidence):
+                    raise ValueError("Catalog review requires a rejected procedure proposal.")
+            elif self.procedure_evidence or not is_manual_abstention(self.triage):
+                raise ValueError("Documentary review requires a valid manual abstention.")
         match = self.uncited_catalog_match
         if match is not None and (match.alert_id != self.alert_id or self.triage.execution_eligible
                                   or self.triage.recommended_next_step != "knowledge_review"):

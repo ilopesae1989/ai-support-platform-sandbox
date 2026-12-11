@@ -70,10 +70,19 @@ class ReviewedCriticality(ReviewedEventPassage):
 class ManualPassageReviewRequest(BaseModel):
     """Host receipt for the unannotated message and its own retrieval."""
     model_config = ConfigDict(extra="forbid", frozen=True)
-    purpose: Literal["manual_abstention_v1"] = "manual_abstention_v1"
+    purpose: Literal["manual_abstention_v1", "catalog_reference_review_v1"] = "manual_abstention_v1"
+    catalog_policy_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     response_id: Annotated[str, Field(min_length=1)]
     message_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
     retrieval_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+    @model_validator(mode="after")
+    def check_receipt_kind(self):
+        if (self.purpose == "catalog_reference_review_v1") != (self.catalog_policy_sha256 is not None):
+            raise ValueError("Catalog review requires its own policy fingerprint.")
+        return self
 
 
 class TriageEvidencePolicy(BaseModel):
@@ -83,13 +92,16 @@ class TriageEvidencePolicy(BaseModel):
     knowledge: KnowledgeEvidencePolicy | None = Field(default=None, exclude_if=lambda value: value is None)
     reviewed_passages: tuple[ReviewedPassage, ...]
     reviewed_criticalities: tuple[ReviewedCriticality, ...] = ()
+    catalog_reference_review: Literal["catalog_reference_review_v1"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     manual_passage_review: Literal["manual_abstention_v1"] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
 
     @model_validator(mode="after")
     def check_review_catalog(self):
-        if self.manual_passage_review and not (
+        if (self.manual_passage_review or self.catalog_reference_review) and not (
             self.knowledge and any(doc.catalog_step and doc.version for doc in self.knowledge.documents)
         ):
             raise ValueError("Manual passage review requires a versioned catalog step.")
@@ -261,7 +273,12 @@ def verify_preparation(triage: AlertTriageResult, response, alert: NormalizedAle
     passages = _retrieved(response, policy) if policy is not None else None
     resolved = {}
     if passages:
+        # In this profile a collision across the two namespaces is ambiguous.
+        catalog_ids = ({d.document_id for d in policy.knowledge.documents}
+                       if policy.catalog_reference_review else set())
         for ref in triage.source_documents:
+            if ref in catalog_ids:
+                continue
             matches = [p for p in passages if ref in (p.item_id, p.uid)]
             if len(matches) == 1:
                 resolved[ref] = matches[0]

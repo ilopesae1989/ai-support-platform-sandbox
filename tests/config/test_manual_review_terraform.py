@@ -13,8 +13,8 @@ from tests.runtime.test_triage_evidence import passage_review
 
 
 @pytest.mark.skipif(not shutil.which("terraform"), reason="requires the local Terraform CLI")
-@pytest.mark.parametrize("enabled", [False, True])
-def test_planned_profile_is_consumed_by_the_worker(passage_review, tmp_path, enabled, monkeypatch):
+@pytest.mark.parametrize("enabled,reference", [(False, False), (True, False), (False, True), (True, True)])
+def test_planned_profile_is_consumed_by_the_worker(passage_review, tmp_path, enabled, reference, monkeypatch, record_property):
     monkeypatch.setenv("CHECKPOINT_DISABLE", "1")
     env = bundle(tmp_path)
     manifest_path = Path(env[PATH_KEY])
@@ -40,6 +40,8 @@ def test_planned_profile_is_consumed_by_the_worker(passage_review, tmp_path, ena
                                    "base_manifest_json": '${file("manifest.json")}',
                                    "base_evidence_json": '${file("evidence.json")}'}},
             "output": {"profile": {"value": "${module.profile.profile}"}}}
+    if reference:
+        root["module"]["profile"]["review_catalog_references"] = True
     (tmp_path / "main.tf.json").write_text(json.dumps(root), encoding="utf-8")
     def terraform(*args):
         return subprocess.run(["terraform", *args], cwd=tmp_path, check=True, capture_output=True, timeout=60).stdout
@@ -54,6 +56,14 @@ def test_planned_profile_is_consumed_by_the_worker(passage_review, tmp_path, ena
     env[HASH_KEY] = rendered["manifest_sha256"]
     configured = build_procedure_configuration(env)
     assert configured.triage_evidence_policy().manual_passage_review == ("manual_abstention_v1" if enabled else None)
-    assert (configured.fingerprint != original.fingerprint) is enabled
-    if not enabled:
+    expected = "catalog_reference_review_v1" if reference else None
+    assert configured.triage_evidence_policy().catalog_reference_review == expected
+    assert (configured.fingerprint != original.fingerprint) is (enabled or reference)
+    record_property("evidence_profile", json.dumps({
+        "manual": enabled, "catalog": reference, "resources": len(plan.get("resource_changes") or []),
+        "manifest_sha256": env[HASH_KEY], "evidence_sha256": sha256(evidence_path.read_bytes()).hexdigest(),
+        "plan_sha256": sha256((tmp_path / "profile.plan").read_bytes()).hexdigest(),
+        "config_sha256": configured.fingerprint,
+    }))
+    if not enabled and not reference:
         assert manifest_path.read_bytes() == base and evidence_path.read_bytes() == evidence
