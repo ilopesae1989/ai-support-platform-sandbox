@@ -110,13 +110,24 @@ class AzureSqlPassageReviewStore:
         return AgentResponse(response_id=rid, raw_representation=ChatResponse(response_id=rid, raw_representation=native))
 
     def inspect_selection(self, execution_id, response):
-        with self._context(execution_id, response) as (_, _, _, state, alert):
+        with self._context(execution_id, response) as (cursor, _, _, state, alert):
             plan = state.plan
+            fingerprint = selector.digest(selector.request_body(plan, alert))
+            if state.state not in ("available", "no_options"):
+                cursor.execute("""SELECT payload_json FROM dbo.e3_passage_selector_receipts WITH (HOLDLOCK)
+                    WHERE request_id=%(request)s AND event='dispatch'""", {"request": plan.request_id})
+                row = cursor.fetchone()
+                if row is not None:
+                    metadata = _decode(row[0])["metadata"]
+                    if metadata["request_id"] != plan.request_id or metadata["map_sha256"] != plan.fingerprint:
+                        raise ValueError("Dispatch differs from the inspected reservation.")
+                    fingerprint = metadata["input_sha256"]
+                    selector.verify_recorded_input(plan, alert, fingerprint)
             return dict(state=state.state, options=len(plan.options), installation_id=self._scope.installation_id,
                         affinity_sha256=self._scope.fingerprint, agent_name=self._triage.name,
                         documentary_version=self._triage.version, request=dict(execution_id=execution_id,
                         request_id=plan.request_id, map_sha256=plan.fingerprint,
-                        input_sha256=selector.digest(selector.request_body(plan, alert))))
+                        input_sha256=fingerprint))
 
     def verify_selector_profile(self, task):
         if (task.installation_id != self._scope.installation_id or task.affinity_sha256 != self._scope.fingerprint
@@ -244,12 +255,14 @@ class AzureSqlPassageReviewStore:
                 raise ValueError("Wrong selector reservation.")
             if state.state == "no_options":
                 return state
-            body = binding.body(state.plan, alert)
             fresh = state.state == "available"
             if fresh:
+                body = binding.body(state.plan, alert)
                 self._append(cursor, scope, 1, manifest=manifest)
                 self._record_selector(cursor, request_id, "dispatch", dispatch)
             else:
+                binding.verify_scope(state.plan)
+                selector.verify_recorded_input(state.plan, alert, binding.input_sha256)
                 cursor.execute("""SELECT event,payload_json FROM dbo.e3_passage_selector_receipts WITH (HOLDLOCK)
                     WHERE request_id=%(request)s""", {"request": request_id})
                 entries = {event: _decode(payload) for event, payload in cursor.fetchall()}
