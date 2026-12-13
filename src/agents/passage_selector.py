@@ -30,11 +30,14 @@ class SelectorBinding:
         return {"request_id": self.request_id, "map_sha256": self.map_sha256,
                 "input_sha256": self.input_sha256, "definition_sha256": self.definition_sha256}
 
-    def body(self, plan, alert):
+    def verify_scope(self, plan):
         if (self.request_id != plan.request_id or self.map_sha256 != plan.fingerprint
                 or not re.fullmatch(r"[a-f0-9]{64}", self.definition_sha256)
                 or not re.fullmatch(r"[1-9][0-9]{0,15}", self.version)):
             raise ValueError("Selector binding differs from the admitted request.")
+
+    def body(self, plan, alert):
+        self.verify_scope(plan)
         body = request_body(plan, alert)
         if digest(body) != self.input_sha256:
             raise ValueError("Selector input differs from its manifest.")
@@ -42,12 +45,21 @@ class SelectorBinding:
 
 
 def request_body(plan, alert):
-    options = plan.choices()
-    schema = {"type": "object", "properties": {"pasaje": {"type": "string", "enum": [*options, "ninguno"]}},
+    return {"input": canonical({"alerta": {"nombre": alert.name, "descripcion": alert.description},
+                                "opciones": plan.choices()}),
+            "max_output_tokens": 512, "tool_choice": "none"}
+
+
+def verify_recorded_input(plan, alert, fingerprint):
+    """Reconstruct either wire contract when reading an existing reservation."""
+    body = request_body(plan, alert)
+    if digest(body) == fingerprint:
+        return
+    schema = {"type": "object", "properties": {"pasaje": {"type": "string", "enum": [*plan.choices(), "ninguno"]}},
               "required": ["pasaje"], "additionalProperties": False}
-    return {"input": canonical({"alerta": {"nombre": alert.name, "descripcion": alert.description}, "opciones": options}),
-            "max_output_tokens": 512, "tool_choice": "none",
-            "text": {"format": {"type": "json_schema", "name": "seleccion_pasaje", "strict": True, "schema": schema}}}
+    body["text"] = {"format": {"type": "json_schema", "name": "seleccion_pasaje", "strict": True, "schema": schema}}
+    if digest(body) != fingerprint:
+        raise ValueError("Recorded selector input differs from its manifest.")
 
 
 def _tokens(obj, key):

@@ -48,6 +48,8 @@ def case(sample, passage_review, tmp_path, monkeypatch):
         if req.method == "POST":
             assert req.headers["x-ms-client-request-id"] == plan.request_id
             assert json.loads(req.content) == dict(body, metadata=binding.metadata(), store=True)
+            assert set(body) == {"input", "tool_choice", "max_output_tokens"}
+            assert body["tool_choice"] == "none" and body["max_output_tokens"] == 512
         return httpx.Response(200, json=reply, headers={"x-request-id":"b"*32, "authorization":"never-persist"})
     def run(fn=handler, pin=binding):
         return sample.store().select_passage(*sample.params, binding=pin, credential=Credential(),
@@ -142,6 +144,54 @@ def test_legacy_and_conflict(case):
     assert sample.store().read(*sample.params).state=="available"
     sample.store().reserve(*sample.params)
     assert run().state=="unconfirmed" and not events() and not calls
+
+
+@pytest.mark.parametrize("history", ["fresh", "rejected", "awaiting_get", "recorded"])
+def test_reading_pre_change_selector_tasks(case, passage_review, monkeypatch, history):
+    sample, binding, reply, _, _, run, events = case
+    store = sample.store()
+    plan = store.read(*sample.params).plan
+    body = selector.request_body(plan, passage_review[1]["admitted"].alert)
+    schema = {"type": "object", "properties": {"pasaje": {"type": "string", "enum": [*plan.choices(), "ninguno"]}},
+              "required": ["pasaje"], "additionalProperties": False}
+    old_body = dict(body, text={"format": {"type": "json_schema", "name": "seleccion_pasaje",
+                                          "strict": True, "schema": schema}})
+    old_binding = replace(binding, input_sha256=selector.digest(old_body))
+    reply["metadata"] = old_binding.metadata()
+    calls = []
+
+    def transport(req):
+        calls.append(req.method)
+        if req.method == "POST":
+            assert json.loads(req.content) == dict(old_body, metadata=old_binding.metadata(), store=True)
+            if history == "rejected":
+                return httpx.Response(400, json={"error": {"code": "invalid_payload", "param": "text"}})
+        elif history == "awaiting_get" and len(calls) == 2:
+            raise httpx.ConnectError("lost GET")
+        return httpx.Response(200, json=reply)
+
+    if history == "fresh":
+        with pytest.raises(ValueError, match="input differs"):
+            run(transport, old_binding)
+        assert not calls and not events()
+        assert store.inspect_selection(*sample.params)["request"]["input_sha256"] == binding.input_sha256
+        return
+
+    with monkeypatch.context() as old:
+        old.setattr(selector, "request_body", lambda plan, alert: old_body)
+        if history == "recorded":
+            assert run(transport, old_binding).state == "recorded"
+        else:
+            with pytest.raises(openai.APIError):
+                run(transport, old_binding)
+    assert store.inspect_selection(*sample.params)["request"]["input_sha256"] == old_binding.input_sha256
+    before = len(calls)
+    with pytest.raises(ValueError, match="original reservation"):
+        run(transport, binding)
+    result = run(transport, old_binding)
+    assert calls[before:] == (["GET"] if history == "awaiting_get" else [])
+    assert result.state == ("unconfirmed" if history == "rejected" else "recorded")
+    assert run(transport, old_binding) == result and calls.count("POST") == 1
 
 
 def test_competing_consumers(case):
@@ -243,7 +293,7 @@ def test_selector_rejection_is_distinguishable_without_replay(case, code, param,
         payload = json.loads(request.content)
         assert payload.pop("metadata") == binding.metadata() and payload.pop("store") is True
         assert selector.digest(payload) == binding.input_sha256
-        assert payload["text"]["format"]["strict"] is True and payload["tool_choice"] == "none"
+        assert "text" not in payload and payload["tool_choice"] == "none"
         return httpx.Response(400, json={"error": {
             "code": code, "type": "invalid_request_error", "param": param, "message": "private-message",
             "details": [{"value": "private-value"}]}}, headers={"authorization": "private-token"})
