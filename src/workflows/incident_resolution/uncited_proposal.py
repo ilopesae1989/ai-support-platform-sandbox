@@ -53,8 +53,13 @@ class UncitedProcedureProposal(BaseModel):
             raise ValueError("Original Triage response differs from the configured agent or invocation.")
         original, text = _original_message(native, explicit_annotations=True, uncited=True)
         message, = (item for item in native.output if item.type == "message")
-        if (original != proposal or getattr(message, "agent_reference", None) != reference
-                or getattr(message, "response_id", None) != native.id):
+        # Foundry can omit the item's attribution. Its verified parent owns this unique message.
+        item_reference = getattr(message, "agent_reference", reference)
+        if (original != proposal or getattr(message, "response_id", native.id) != native.id
+                or not isinstance(item_reference, dict)
+                or item_reference.get("type") != reference["type"]
+                or item_reference.get("name") != definition.name
+                or item_reference.get("version", definition.version) != definition.version):
             raise ValueError("Original Triage message differs from the consumed proposal or invocation.")
         return cls(reason="procedure_claim_without_citations", agent=definition.name, version=definition.version,
                    response_id=native.id, message_sha256=sha256(text.encode("utf-8")).hexdigest(), original_text=text)

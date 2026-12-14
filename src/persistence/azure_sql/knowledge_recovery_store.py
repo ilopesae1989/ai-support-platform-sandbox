@@ -204,7 +204,7 @@ class AzureSqlKnowledgeRecoveryStore:
         claim = access_claim(cursor, eid, origin, self._scope.fingerprint, owner, verify, reserve=False)
         return admitted, owner, raw, claim
 
-    def _observed(self, cursor, eid, claim, *, terminal_state=None):
+    def _observed(self, cursor, eid, claim, outcome, *, terminal_state=None):
         terminal = terminal_state is not None
         cursor.execute(_EVENTS + " AND attempt_id=%(attempt)s", {"execution":eid, "attempt":claim.recovery_attempt_id})
         rows = cursor.fetchall()
@@ -233,6 +233,11 @@ class AzureSqlKnowledgeRecoveryStore:
             ids[role] = rid
         if len(set(ids.values())) != 2 or len(rows) != (10 if terminal else 9):
             raise ValueError("Ambiguous recovery journal.")
+        proposal = outcome["request"].get("uncited_proposal")
+        if proposal is not None and (
+            proposal["agent"], proposal["version"], proposal["response_id"]
+        ) != (self._triage.name, self._triage.version, ids["alert_triage"]):
+            raise ValueError("Uncited proposal attribution differs from the recovery journal.")
         return ids
 
     def resume_state(self, eid, origin):
@@ -246,7 +251,7 @@ class AzureSqlKnowledgeRecoveryStore:
             if outcome["kind"] != "initial_triage":
                 raise ValueError("Expected the recovered Triage outcome.")
             state = "invalid_json" if outcome["request"].get("triage_error") == "invalid_json" else "validado_por_consumidor"
-            self._observed(cursor, eid, claim, terminal_state=state)
+            self._observed(cursor, eid, claim, outcome, terminal_state=state)
             return "recorded", outcome
 
     def finish_recovery(self, eid, origin, winner, knowledge_id, triage_id, status, outcome):
@@ -260,7 +265,7 @@ class AzureSqlKnowledgeRecoveryStore:
                     or (outcome["request"].get("triage_error") == "invalid_json") != (status == "invalid_json")):
                 raise ValueError("Unexpected terminal outcome.")
             terminal_state = "invalid_json" if status == "invalid_json" else "validado_por_consumidor"
-            ids = self._observed(cursor, eid, claim, terminal_state=terminal_state if raw is not None else None)
+            ids = self._observed(cursor, eid, claim, outcome, terminal_state=terminal_state if raw is not None else None)
             if ids["knowledge"] != knowledge_id or ids["alert_triage"] != triage_id:
                 raise ValueError("Consumer response IDs do not match the journal.")
             if raw is not None:

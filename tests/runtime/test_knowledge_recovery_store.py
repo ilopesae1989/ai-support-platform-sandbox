@@ -5,6 +5,7 @@ from contextlib import closing
 from dataclasses import replace
 from functools import partial
 from hashlib import sha256
+import json
 import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,14 +13,17 @@ from uuid import uuid4
 
 import pytest
 
+from src.agents.catalog import AgentKey
 from src.alert_worker import first_start_checkpoint_types
 from src.persistence.azure_sql.knowledge_recovery_store import AzureSqlKnowledgeRecoveryStore, KnowledgeRecoveryOrigin
-from src.runtime.incident_first_start import run_first_triage
+from src.runtime.incident_first_start import run_first_triage, triage_outcome
 from src.workflows.incident_resolution.executors.knowledge import KnowledgeExecutor
-from src.workflows.incident_resolution.initial_triage import build_initial_triage_workflow
+from src.workflows.incident_resolution.initial_triage import InitialTriageAssessment, build_initial_triage_workflow
+from src.workflows.incident_resolution.uncited_proposal import UncitedProcedureProposal
 from tests.runtime.test_alert_worker import Checkpoints
 from tests.runtime.test_incident_first_start import case, execute
 from tests.runtime.test_passage_review_store import Connection, Cursor, sqlite_schema
+from tests.runtime.test_uncited_proposal import original_text
 from tests.workflows.incident_resolution.test_routing import create_context
 
 
@@ -143,7 +147,6 @@ def test_foreign_or_unconfirmed_input_blocks_reservation(case,recovery,change):
     assert execute(case,"SELECT COUNT(*) FROM e3_knowledge_recoveries")==[(0,)]
 
 def test_terminal_marker_requires_atomic_outcome(case, recovery):
-    from src.agents.catalog import AgentKey
     origin, make = recovery
     store = make()
     winner = store.reserve(case.eid, origin)
@@ -153,10 +156,8 @@ def test_terminal_marker_requires_atomic_outcome(case, recovery):
     assert store.resume_state(case.eid, origin) == ("reconcile", None)
 
 
-def test_failed_final_update_rolls_back_marker_and_lost_ack_recovers(case, recovery):
-    from src.agents.catalog import AgentKey
-    from src.runtime.incident_first_start import triage_outcome
-    from src.workflows.incident_resolution.initial_triage import InitialTriageAssessment
+@pytest.fixture
+def observed_recovery(case, recovery):
     origin, make = recovery
     store = make()
     winner = store.reserve(case.eid, origin)
@@ -166,6 +167,12 @@ def test_failed_final_update_rolls_back_marker_and_lost_ack_recovers(case, recov
         store.record_event(case.eid, winner, "cabeceras", role=role, http_status=200)
         store.record_event(case.eid, winner, "respuesta", role=role, response_id="resp_"+role.value, response_status="completed")
     store.record_event(case.eid, winner, "salida_agente", consumer_state="validado_por_consumidor")
+    return origin, make, winner
+
+
+def test_failed_final_update_rolls_back_marker_and_lost_ack_recovers(case, observed_recovery):
+    origin, make, winner = observed_recovery
+    store = make()
     triage = create_context(procedure_match="none", execution_eligible=False, recommended_next_step="manual_analysis",
                             procedure_found=False).triage.model_copy(update={"source_severity":case.alert.source_severity})
     assessment = InitialTriageAssessment(alert_id=case.alert.alert_id, source_severity=case.alert.source_severity, triage=triage)
@@ -184,3 +191,38 @@ def test_failed_final_update_rolls_back_marker_and_lost_ack_recovers(case, recov
     execute(case, "UPDATE e3_foundry_request_events SET consumer_state='invalid_json' WHERE agent_role='alert_triage' AND phase='salida_agente'")
     with pytest.raises(ValueError, match="Unconfirmed terminal receipt"):
         store.resume_state(case.eid, origin)
+
+
+@pytest.mark.parametrize(("field", "other"), [
+    ("response_id", "resp_another"), ("agent", "another-agent"), ("version", "14"),
+])
+def test_uncited_proposal_matches_recovery_journal_on_write_and_read(
+    case, observed_recovery, original_text, field, other
+):
+    origin, make, winner = observed_recovery
+    alert = case.alert
+    proposal = UncitedProcedureProposal(
+        reason="procedure_claim_without_citations", agent="agent-triage", version="15",
+        response_id="resp_alert_triage", original_text=original_text,
+        message_sha256=sha256(original_text.encode("utf-8")).hexdigest(),
+    )
+    manual = proposal.manual_result(source_severity=alert.source_severity,
+                                   affected_resource=alert.affected_resource, affected_service=alert.service)
+    assessment = InitialTriageAssessment(alert_id=alert.alert_id, source_severity=alert.source_severity,
+                                         triage=manual, uncited_proposal=proposal)
+    correct = triage_outcome(assessment, alert.alert_id)
+    different = triage_outcome(assessment.model_copy(update={
+        "uncited_proposal": proposal.model_copy(update={field: other})
+    }), alert.alert_id)
+    args = (case.eid, origin, winner, "resp_knowledge", "resp_alert_triage", "validated")
+    with pytest.raises(ValueError, match="proposal.*journal"):
+        make().finish_recovery(*args, different)
+    assert make().resume_state(case.eid, origin) == ("reconcile", None)
+    assert make().finish_recovery(*args, correct) == correct
+    assert make().resume_state(case.eid, origin) == ("recorded", correct)
+
+    # A row from a previous release can already contain inconsistent audit metadata.
+    execute(case, "UPDATE incident_workflow_starts SET outcome_json=? WHERE execution_id=?",
+            (json.dumps(different), case.eid))
+    with pytest.raises(ValueError, match="proposal.*journal"):
+        make().resume_state(case.eid, origin)
