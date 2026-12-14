@@ -7,6 +7,7 @@ from agent_framework import (
 )
 
 from ..knowledge_evidence import for_triage
+from ..uncited_proposal import UncitedProcedureProposal, is_uncited_proposal
 from ..passage_review import catalog_review_request, manual_review_request
 from src.communication.context import (
     build_safe_communication_context,
@@ -54,6 +55,7 @@ class AlertTriageExecutor(Executor):
         assess_preparation=None,
         knowledge_policy=None,
         review_policy=None,
+        triage_definition=None,
     ) -> None:
         super().__init__(
             id="alert_triage"
@@ -63,6 +65,7 @@ class AlertTriageExecutor(Executor):
         self._assess_preparation = assess_preparation
         self._knowledge_policy = knowledge_policy
         self._review_policy = review_policy
+        self._triage_definition = triage_definition
 
     @handler
     async def triage_alert(
@@ -89,6 +92,7 @@ class AlertTriageExecutor(Executor):
         evidence = None
         triage_error = None
         review_request = None
+        uncited_proposal = None
         if self._assess_preparation is None:
             result = await self._agents.run_alert_triage(prompt)
         else:
@@ -117,7 +121,15 @@ class AlertTriageExecutor(Executor):
             else:
                 proposal = result
                 result, evidence = self._assess_preparation(proposal, response, context.alert)
-                if evidence is None:
+                if (evidence is None and self._triage_definition is not None and result == proposal
+                        and is_uncited_proposal(proposal)
+                        and not getattr(context.knowledge_evidence, "uncited_catalog_match", None)):
+                    uncited_proposal = UncitedProcedureProposal.from_response(proposal, response, self._triage_definition)
+                    result = uncited_proposal.manual_result(
+                        source_severity=context.alert.source_severity, affected_resource=context.alert.affected_resource,
+                        affected_service=context.alert.service,
+                    )
+                elif evidence is None:
                     review_request = manual_review_request(result, response, self._review_policy)
                 elif not getattr(context.knowledge_evidence, "uncited_catalog_match", None):
                     review_request = catalog_review_request(
@@ -133,6 +145,7 @@ class AlertTriageExecutor(Executor):
             classification=context.classification,
             knowledge=context.knowledge,
             triage=result,
+            uncited_proposal=uncited_proposal,
             procedure_evidence=evidence,
             triage_error=triage_error,
             documentary_review_request=review_request,

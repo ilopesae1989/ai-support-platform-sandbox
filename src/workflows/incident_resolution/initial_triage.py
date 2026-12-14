@@ -10,6 +10,7 @@ from src.workflows.incident_resolution.executors.classification import Classific
 from src.workflows.incident_resolution.executors.knowledge import KnowledgeExecutor
 from src.workflows.incident_resolution.executors.triage import AlertTriageExecutor
 from .triage_evidence import ManualPassageReviewRequest, ProcedureEvidenceDecision, verify_preparation
+from .uncited_proposal import UncitedProcedureProposal
 from .knowledge_evidence import UncitedCatalogMatch
 from .passage_review import PassageReview, is_manual_abstention, is_rejected_proposal
 from src.workflows.incident_resolution.models import (
@@ -28,6 +29,7 @@ class InitialTriageAssessment(BaseModel):
     source_severity: str | None
     triage: AlertTriageResult
     procedure_evidence: ProcedureEvidenceDecision | None = Field(default=None, exclude_if=lambda value: value is None)
+    uncited_proposal: UncitedProcedureProposal | None = Field(default=None, exclude_if=lambda value: value is None)
     documentary_review_request: ManualPassageReviewRequest | None = Field(default=None, exclude_if=lambda value: value is None)
     triage_error: Literal["invalid_json"] | None = Field(default=None, exclude_if=lambda value: value is None)
     uncited_catalog_match: UncitedCatalogMatch | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -43,6 +45,14 @@ class InitialTriageAssessment(BaseModel):
     def check_source_fields(self):
         if self.triage.source_severity != self.source_severity:
             raise ValueError("Stored source severities disagree.")
+        if self.uncited_proposal is not None:
+            expected = self.uncited_proposal.manual_result(
+                source_severity=self.source_severity, affected_resource=self.triage.affected_resource,
+                affected_service=self.triage.affected_service,
+            )
+            if (self.triage != expected or self.triage_error or self.procedure_evidence
+                    or self.uncited_catalog_match or self.documentary_review_request):
+                raise ValueError("Uncited procedure evidence requires the host manual decision alone.")
         if self.documentary_review_request:
             if self.triage_error or self.uncited_catalog_match:
                 raise ValueError("Incompatible evidence for documentary review.")
@@ -111,6 +121,7 @@ class RecordAssessment(Executor):
             alert_id=alert.alert_id,
             procedure_evidence=getattr(message, "procedure_evidence", None),
             documentary_review_request=message.documentary_review_request,
+            uncited_proposal=getattr(message, "uncited_proposal", None),
             triage_error=getattr(message, "triage_error", None),
             uncited_catalog_match=getattr(message, "uncited_catalog_match", None),
             source_severity=alert.source_severity,
@@ -119,7 +130,7 @@ class RecordAssessment(Executor):
         await ctx.yield_output(assessment)
 
 
-def build_initial_triage_workflow(agents, affinity, execution_store, *, evidence_policy=None):
+def build_initial_triage_workflow(agents, affinity, execution_store, *, evidence_policy=None, triage_definition=None):
     if agents.deployment_fingerprint != affinity.foundry_sha256:
         raise ValueError("First-start agents differ from the admission configuration.")
     classification = ClassificationExecutor(agents, id="first-start-" + affinity.fingerprint,
@@ -128,6 +139,7 @@ def build_initial_triage_workflow(agents, affinity, execution_store, *, evidence
     knowledge = KnowledgeExecutor(agents=agents, evidence_policy=knowledge_policy)
     triage = AlertTriageExecutor(
         agents=agents, knowledge_policy=knowledge_policy, review_policy=evidence_policy,
+        triage_definition=triage_definition,
         assess_preparation=partial(verify_preparation, policy=evidence_policy),
     )
     terminal = RecordAssessment(id="record_triage")
