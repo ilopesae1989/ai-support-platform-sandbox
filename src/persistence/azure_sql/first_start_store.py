@@ -124,6 +124,10 @@ def _outcome_for_alert(doc, alert):
     validated = validate_outcome(doc, alert.alert_id)
     if validated["kind"] == "initial_triage" and validated["request"]["source_severity"] != alert.source_severity:
         raise ValueError("Stored source severity differs from the admitted alert.")
+    if validated["kind"] == "initial_triage" and validated["request"].get("uncited_proposal") is not None:
+        triage = validated["request"]["triage"]
+        if (triage["affected_resource"], triage["affected_service"]) != (alert.affected_resource, alert.service):
+            raise ValueError("Manual review target differs from the admitted alert.")
     return validated
 
 

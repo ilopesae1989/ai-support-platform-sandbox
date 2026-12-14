@@ -143,6 +143,7 @@ class AlertWorker:
 def first_start_checkpoint_types():
     return admitted_incident_checkpoint_allowed_types() | {
         "src.workflows.incident_resolution.initial_triage:InitialTriageAssessment",
+        "src.workflows.incident_resolution.uncited_proposal:UncitedProcedureProposal",
         "src.workflows.incident_resolution.triage_evidence:ProcedureEvidenceDecision",
         "src.workflows.incident_resolution.triage_evidence:CitedCatalogStep",
         "src.workflows.incident_resolution.triage_evidence:ManualPassageReviewRequest",
@@ -201,13 +202,14 @@ def build_alert_worker(environment, *, recovery_binding: KnowledgeRecoveryBindin
                                    credential_factory=partial(ManagedIdentityCredential, client_id=foundry.managed_identity_client_id))
     return AlertWorker(AzureSqlFirstStartStore(connection_factory=connect, execution_affinity=scope),
                        partial(build_initial_triage_workflow, agents=agents, affinity=scope, execution_store=executions,
-                               evidence_policy=evidence_policy),
+                               evidence_policy=evidence_policy, triage_definition=deployment.catalog[AgentKey.ALERT_TRIAGE]),
                        AzureSqlCheckpointStorage(connection_factory=connect, allowed_checkpoint_types=sorted(first_start_checkpoint_types())),
                        conversation, passage_reviews=reviews,
                        passage_credential_factory=partial(SyncManagedIdentityCredential, client_id=foundry.managed_identity_client_id),
                        knowledge_recoveries=recoveries, recovery_agent_factory=recovery_factory, recovery_binding=recovery_binding,
                        recovery_workflow_factory=partial(build_initial_triage_workflow, agents=agents, affinity=recovery_scope,
-                           execution_store=None, evidence_policy=evidence_policy) if recovery_binding is not None else None)
+                           execution_store=None, evidence_policy=evidence_policy,
+                           triage_definition=deployment.catalog[AgentKey.ALERT_TRIAGE]) if recovery_binding is not None else None)
 
 
 def main(argv=None):
