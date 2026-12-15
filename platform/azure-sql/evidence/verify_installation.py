@@ -131,8 +131,14 @@ def verify_selector(reports, anchors, profile, manifest):
             "selector planned release")
     for report in (rollback, delegation):
         batch = report["lote"]
+        before = report["antes"]
+        catalog = before["catalogo"]
+        for field in ("objeto_padre", "principal_runtime"):
+            require(type(catalog[field]) is int and catalog[field] > 0, "selector catalog " + field)
+        require(catalog["objeto_destino"] is None, "selector table already present at rehearsal")
+        require(manifest_hash(before) == manifest_hash(report["despues"]), "selector catalog changed on rollback")
         require(type(batch["rollback"]) in (int, bool) and batch["rollback"] == 1 and batch["error_sql"] is None
-                and batch["profundidad_final"] == batch["xact_state_final"] == 0 and report["antes"] == report["despues"],
+                and batch["profundidad_final"] == batch["xact_state_final"] == 0,
                 "selector rehearsal rollback")
     for key, field in (("promotion", "recibo_sha256"), ("probe", "paquete_sha256")):
         pin = anchors["selector_attestation"][key]
