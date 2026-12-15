@@ -20,7 +20,7 @@ resource "azapi_resource" "res-1" {
       }]
       testLinks = [{
         method     = "get"
-        requestUri = "https://management.azure.com:443/subscriptions/557fdabc-f3b6-4c24-a9ae-e9e89b5ad172/resourceGroups/rg-icenter-sandbox-integration/providers/Microsoft.Web/connections/office365/extensions/proxy/testconnection?api-version=2016-06-01"
+        requestUri = "https://management.azure.com:443${var.ref_foundation_res_5_id}/providers/Microsoft.Web/connections/office365/extensions/proxy/testconnection?api-version=2016-06-01"
       }]
     }
   }
@@ -77,7 +77,7 @@ resource "azapi_resource" "res-3" {
       }]
       testLinks = [{
         method     = "get"
-        requestUri = "https://management.azure.com:443/subscriptions/557fdabc-f3b6-4c24-a9ae-e9e89b5ad172/resourceGroups/rg-icenter-sandbox-integration/providers/Microsoft.Web/connections/sql/extensions/proxy/testconnection?api-version=2016-06-01"
+        requestUri = "https://management.azure.com:443${var.ref_foundation_res_5_id}/providers/Microsoft.Web/connections/sql/extensions/proxy/testconnection?api-version=2016-06-01"
       }]
     }
   }
