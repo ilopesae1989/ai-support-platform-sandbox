@@ -82,9 +82,10 @@ def fixture(root, name, planned=None):
     delegated = dict(review_manifest=selector,migration_client_id=profile["migration_client_id"],
                      migration_job_id=profile["job_resource_id"],migration_image=profile["image"])
     batch = dict(rollback=1,error_sql=None,profundidad_final=0,xact_state_final=0)
-    sel["reversion"] = receipt("selector","reversion",dict(antes={},despues={},lote=dict(batch,objeto_final=None),
+    snapshot = {"catalogo": {"objeto_padre": 40, "principal_runtime": 8, "objeto_destino": None}}
+    sel["reversion"] = receipt("selector","reversion",dict(antes=snapshot,despues=snapshot,lote=dict(batch,objeto_final=None),
           terraform=dict(manifiesto=selector)))
-    sel["delegacion"] = receipt("selector","delegacion",dict(antes={},despues={},recibo_sha256=sel["reversion"],
+    sel["delegacion"] = receipt("selector","delegacion",dict(antes=snapshot,despues=snapshot,recibo_sha256=sel["reversion"],
           lote=dict(batch,tabla_final=None,modulo_final=None,principal_interno_final=None),terraform=dict(manifiesto=delegated)))
     sel["plan"] = receipt("selector","plan",dict(recibo_sha256=sel["delegacion"],release=dict(
           manifiesto_sha256=hashed(delegated),table=selector["table"],database_resource_id=target["database_id"])))
@@ -190,6 +191,33 @@ class InstallationEvidence(unittest.TestCase):
     def test_missing_receipt(self):
         (self.a/"evidence/selector/plan.json").unlink()
         self.read(self.a)
+
+    def test_require_observed_catalog_on_both_rehearsals(self):
+        baseline = {"objeto_padre": 40, "principal_runtime": 8, "objeto_destino": None}
+        cases = [
+            ({}, {}),
+            ({"catalogo": {}}, {"catalogo": {}}),
+            ({"catalogo": dict(baseline, objeto_destino=90)}, {"catalogo": dict(baseline, objeto_destino=90)}),
+            ({"catalogo": dict(baseline, principal_runtime=False)}, {"catalogo": dict(baseline, principal_runtime=False)}),
+            ({"catalogo": dict(baseline, observation=1)}, {"catalogo": dict(baseline, observation=True)}),
+        ]
+        directory = self.a / "evidence" / "selector"
+        for role in ("reversion", "delegacion"):
+            for before, after in cases:
+                with self.subTest(role=role, before=before, after=after):
+                    anchors = fixture(self.a, "example-a")
+                    pins = anchors["receipts"]["selector"]
+                    previous = None
+                    for name in ("reversion", "delegacion", "plan"):
+                        path = directory / (name + ".json")
+                        report = json.loads(path.read_bytes())
+                        if name == role:
+                            report.update(antes=before, despues=after)
+                        if previous is not None:
+                            report["recibo_sha256"] = previous
+                        previous = pins[name] = write(path, report)
+                    write(self.a / "anchors.json", anchors)
+                    self.read(self.a)
 
     def test_foreign_promotion_reference(self):
         self.anchors["selector_attestation"]["promotion"]=self.other["selector_attestation"]["promotion"]
