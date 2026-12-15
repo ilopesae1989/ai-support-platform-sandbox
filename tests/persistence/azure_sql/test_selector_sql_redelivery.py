@@ -23,7 +23,7 @@ def sql_database():
     if os.environ.get("E3_SELECTOR_LOCALDB") != "1":
         pytest.skip("Set E3_SELECTOR_LOCALDB=1 on Windows with SQL Server Express LocalDB")
     name = "e3_selector_" + uuid4().hex
-    local = r"Server=(localdb)\MSSQLLocalDB;Trusted_Connection=yes;Encrypt=no;Connection Timeout=30;"
+    local = r"Server=(localdb)\MSSQLLocalDB;Trusted_Connection=yes;Encrypt=no;"
 
     def connect(database=name, autocommit=False):
         return mssql_python.connect(local + "Database=" + database, autocommit=autocommit)
