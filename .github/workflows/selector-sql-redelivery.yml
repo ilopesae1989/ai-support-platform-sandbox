@@ -1,0 +1,32 @@
+name: Selector SQL redelivery
+on:
+  pull_request:
+    branches:
+      - codex/e3-core-recuperacion
+    paths:
+      - '.github/workflows/selector-sql-redelivery.yml'
+      - 'tests/persistence/azure_sql/test_selector_sql_redelivery.py'
+      - 'src/persistence/azure_sql/passage_review_store.py'
+      - 'src/agents/passage_selector.py'
+      - 'platform/azure-sql/candidates/e3_passage*.sql'
+permissions:
+  contents: read
+jobs:
+  sql-redelivery:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare disposable SQL Server and test dependencies
+        shell: pwsh
+        run: |
+          SqlLocalDB.exe start MSSQLLocalDB
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          py -3.12 -m pip install --disable-pip-version-check -r requirements-dev.txt -r requirements-runtime.txt
+      - name: Exercise concurrent delivery through the SQL-backed selector
+        shell: pwsh
+        env:
+          E3_SELECTOR_LOCALDB: '1'
+        run: py -3.12 -m pytest -q -m local_container tests/persistence/azure_sql/test_selector_sql_redelivery.py
