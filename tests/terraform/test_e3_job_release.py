@@ -20,7 +20,8 @@ spec.loader.exec_module(builder)
 def synthetic(work, installation):
     old_root = work / "existing"
     old_root.mkdir()
-    for name in (*builder.CONFIG, "plantilla.tf"):
+    shutil.copyfile(ENTRY.parent / "legacy/plantilla.tf", old_root / "plantilla.tf")
+    for name in builder.CONFIG:
         (old_root / name).write_text("{}\n" if name.endswith(".json") else "# synthetic\n")
     declaration = {"resource": {"azapi_resource": {"consumidor_e3": {
         "type": "Microsoft.App/jobs@2025-07-01", "name": installation,
@@ -116,3 +117,105 @@ def test_release_body_with_terraform(tmp_path, installation):
     assert result == wanted
     builder.write_json(dest / "job-body.json", result)
     run("plan", "-detailed-exitcode", "-input=false")
+
+def test_refuse_additional_resource_within_supported_template(tmp_path):
+    synthetic(tmp_path, "one")
+    with (tmp_path / "existing/plantilla.tf").open("a") as out:
+        out.write('resource "terraform_data" "keep" { input = "persist" }')
+    with pytest.raises(ValueError, match="plantilla.tf"):
+        builder.prepare(tmp_path / "profile.json", tmp_path / "candidate")
+    assert not (tmp_path / "candidate").exists()
+
+
+@pytest.mark.parametrize("role", ["source", "target"])
+@pytest.mark.parametrize("problem", ["duplicate", "oversize", "numeric_hash", "reserved", "extra"])
+def test_reject_invalid_manifest_with_matching_sha(tmp_path, role, problem):
+    _, _, profile = synthetic(tmp_path, "one")
+    path = tmp_path / profile[role]["manifest_file"]
+    raw = path.read_bytes()
+    if problem == "duplicate":
+        raw = b'{"schema_version":"product-release-v1",' + raw[1:]
+    elif problem == "oversize":
+        raw += b" " * (65537 - len(raw))
+    else:
+        doc = json.loads(raw)
+        if problem == "numeric_hash":
+            doc["source_sha256"] = int("2" * 64)
+        elif problem == "reserved":
+            doc["release_id"] = "LaTeSt"
+        else:
+            doc["extra"] = "unreviewed"
+        raw = json.dumps(doc).encode()
+    path.write_bytes(raw)
+    profile[role]["manifest_sha256"] = sha256(raw).hexdigest()
+    builder.write_json(tmp_path / "profile.json", profile)
+    with pytest.raises(ValueError):
+        builder.prepare(tmp_path / "profile.json", tmp_path / "candidate")
+    assert not (tmp_path / "candidate").exists()
+
+
+@pytest.mark.parametrize("git_marker", ["file", "directory"])
+def test_private_destination_outside_worktrees(tmp_path, git_marker):
+    synthetic(tmp_path, "one")
+    checkout = tmp_path / "other-checkout"
+    checkout.mkdir()
+    if git_marker == "file":
+        (checkout / ".git").write_text("gitdir: ../worktrees/synthetic")
+    else:
+        (checkout / ".git").mkdir()
+    with pytest.raises(ValueError, match="checkout"):
+        builder.prepare(tmp_path / "profile.json", checkout / "private" / "generated")
+    assert not (checkout / "private").exists()
+
+
+def test_saved_plan_scope(tmp_path):
+    scope_spec = spec_from_file_location("e3_review_plan", ENTRY.with_name("verify_plan.py"))
+    verifier = module_from_spec(scope_spec)
+    scope_spec.loader.exec_module(verifier)
+    row = {"address": verifier.ADDRESS, "mode": "managed", "change": {
+        "actions": ["update"], "before": {"id": "job"}, "after": {"id": "job"}}}
+    plan = {"format_version": "1.2", "errored": False, "resource_changes": [row]}
+    assert verifier.verify_scope(plan) == "update"
+    noop = deepcopy(plan)
+    noop["resource_changes"][0]["change"]["actions"] = ["no-op"]
+    assert verifier.verify_scope(noop) == "no-op"
+    extra = dict(row, address="terraform_data.keep", change={"actions": ["delete"]})
+    for invalid in (
+        dict(plan, resource_changes=[row, extra]),
+        dict(plan, resource_changes=[]),
+        dict(plan, resource_changes=[dict(row, previous_address="azapi_resource.other")]),
+        dict(plan, resource_changes=[dict(row, change=dict(row["change"], actions=["delete", "create"]))]),
+        dict(plan, resource_drift=[extra]),
+        dict(plan, deferred_changes=[row]),
+        dict(plan, checks=[{"status": "unknown"}]),
+        dict(plan, output_changes={"other": {"actions": ["delete"]}}),
+        dict(plan, errored=True),
+    ):
+        with pytest.raises(ValueError):
+            verifier.verify_scope(invalid)
+
+
+def test_hcl_also_rejects_duplicate_in_direct_consumer(tmp_path):
+    tf = shutil.which("terraform")
+    if not tf:
+        pytest.skip("Terraform CLI required for the local consumer")
+    _, _, profile = synthetic(tmp_path, "one")
+    dest = tmp_path / "candidate"
+    builder.prepare(tmp_path / "profile.json", dest)
+    (dest / builder.JOB_FILE).unlink()
+    (dest / "test.tf").write_text('resource "terraform_data" "job" { input = module.promocion_e4.body }')
+    path = dest / "target-release.json"
+    raw = b'{"schema_version":"product-release-v1",' + path.read_bytes()[1:]
+    path.write_bytes(raw)
+    vars_path = dest / "installation.auto.tfvars.json"
+    values = json.loads(vars_path.read_bytes())
+    values["installation_release"]["target"]["manifest_sha256"] = sha256(raw).hexdigest()
+    builder.write_json(vars_path, values)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TF_")}
+    env["CHECKPOINT_DISABLE"] = "1"
+    subprocess.run([tf, "init", "-backend=false", "-input=false"], cwd=dest, env=env, check=True,
+                   capture_output=True, timeout=60)
+    proc = subprocess.run([tf, "plan", "-input=false", "-no-color"], cwd=dest, env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 1
+    assert "Each OCI digest and exact manifest" in proc.stderr

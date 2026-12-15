@@ -5,10 +5,15 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-MODULE = HERE.parents[3] / "infra/terraform/azure-recreation/modules/e3_job_release/main.tf"
+CHECKOUT = HERE.parents[3]
+sys.path.insert(0, str(CHECKOUT))
+from src.runtime.execution_affinity import ProductReleaseIdentity
+
+MODULE = CHECKOUT / "infra/terraform/azure-recreation/modules/e3_job_release/main.tf"
 CONFIG = ("terraform.tf", "provider.tf", "backend.tf.json", ".terraform.lock.hcl")
 JOB_FILE = "consumidor.tf.json"
 LIFECYCLES = {"All", "Init", "Main", "None"}
@@ -59,9 +64,33 @@ def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def unique_members(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate release manifest member")
+        result[key] = value
+    return result
+
+
+def read_manifest(path, expected_hash):
+    with path.open("rb") as stream:
+        raw = stream.read(65537)
+    if len(raw) > 65536 or sha256(raw).hexdigest() != expected_hash:
+        raise ValueError("Release manifest exceeds 65536 bytes or differs from its declared digest")
+    doc = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_members)
+    fields = {"schema_version", "release_id", "source_sha256", "environment_sha256"}
+    if not isinstance(doc, dict) or set(doc) != fields or doc.pop("schema_version") != "product-release-v1":
+        raise ValueError("Unsupported release manifest schema")
+    ProductReleaseIdentity(**doc)
+    return raw
+
+
 def prepare(profile_path, destination):
     profile_path = Path(profile_path).resolve()
     destination = Path(destination).resolve()
+    if destination.is_relative_to(CHECKOUT) or any((p / ".git").exists() for p in (destination, *destination.parents)):
+        raise ValueError("Choose a private destination outside the checkout")
     profile = json.loads(profile_path.read_bytes())
     inputs = profile_path.parent
     original = (inputs / profile["terraform_dir"]).resolve()
@@ -72,12 +101,16 @@ def prepare(profile_path, destination):
                p.name in ("terraform.tfvars", "terraform.tfvars.json")) and not p.name.startswith((".", "~"))}
     if active != {"terraform.tf", "provider.tf", "backend.tf.json", "plantilla.tf", JOB_FILE}:
         raise ValueError("The source root differs from the supported E3 promotion layout")
+    template = (original / "plantilla.tf").read_text(encoding="utf-8")
+    if template != (HERE / "legacy/plantilla.tf").read_text(encoding="utf-8"):
+        raise ValueError("Unrecognized plantilla.tf; review its declarations before migration")
     body = aligned_body(json.loads((inputs / profile["job_body_file"]).read_bytes()), profile["identity_settings"])
     job = bind_job(json.loads((original / JOB_FILE).read_bytes()))
     release = {"container_name": profile["container_name"], "repository": profile["repository"]}
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         root = Path(temp) / "root"
+        root.mkdir(mode=0o700)
         modules = root / "modules/promocion_e4"
         modules.mkdir(parents=True)
         for name in CONFIG:
@@ -88,9 +121,7 @@ def prepare(profile_path, destination):
         write_json(root / "job-body.json", body)
         for role in ("source", "target"):
             artifact = profile[role]
-            raw = (inputs / artifact["manifest_file"]).read_bytes()
-            if sha256(raw).hexdigest() != artifact["manifest_sha256"]:
-                raise ValueError(f"{role} manifest digest differs")
+            raw = read_manifest(inputs / artifact["manifest_file"], artifact["manifest_sha256"])
             (root / f"{role}-release.json").write_bytes(raw)
             release[role] = {key: artifact[key] for key in ("digest", "manifest_sha256")}
         write_json(root / "installation.auto.tfvars.json", {"installation_release": release})

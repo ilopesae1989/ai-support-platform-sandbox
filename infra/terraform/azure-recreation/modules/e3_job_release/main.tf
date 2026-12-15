@@ -36,11 +36,17 @@ variable "transition" {
       sha256(base64decode(r.manifest_base64)) == r.manifest_sha256 &&
       base64encode(base64decode(r.manifest_base64)) == r.manifest_base64 &&
       jsondecode(base64decode(r.manifest_base64)).schema_version == "product-release-v1" &&
+      # Every allowed key and value is a string without colons. Each extra member
+      # adds a separator even if jsondecode collapses a duplicate key.
+      length(regexall(":", base64decode(r.manifest_base64))) == 4 &&
+      length(r.manifest_base64) / 4 * 3 - length(regexall("=", r.manifest_base64)) <= 65536 &&
       length(keys(jsondecode(base64decode(r.manifest_base64)))) == 4 &&
       jsondecode(base64decode(r.manifest_base64)).release_id == tostring(jsondecode(base64decode(r.manifest_base64)).release_id) &&
       can(regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", jsondecode(base64decode(r.manifest_base64)).release_id)) &&
       !contains(["latest", "default"], lower(jsondecode(base64decode(r.manifest_base64)).release_id)) &&
+      jsondecode(base64decode(r.manifest_base64)).source_sha256 == tostring(jsondecode(base64decode(r.manifest_base64)).source_sha256) &&
       can(regex("^[0-9a-f]{64}$", jsondecode(base64decode(r.manifest_base64)).source_sha256)) &&
+      jsondecode(base64decode(r.manifest_base64)).environment_sha256 == tostring(jsondecode(base64decode(r.manifest_base64)).environment_sha256) &&
       can(regex("^[0-9a-f]{64}$", jsondecode(base64decode(r.manifest_base64)).environment_sha256))
     )]), false)
     error_message = "Each OCI digest and exact manifest must match its declared release fingerprints."
